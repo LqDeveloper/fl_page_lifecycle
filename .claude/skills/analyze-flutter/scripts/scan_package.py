@@ -483,7 +483,12 @@ def analyse_concurrency(clean, rel, results):
                     '每敲一个字符发一个请求。需确认 onChanged 回调里到底做了什么'})
 
     # 7) 滚动分页没有 in-flight 守卫
-    if re.search(r'addListener|onNotification|NotificationListener', clean) and has_net:
+    # 必须真的有滚动的痕迹。只看 addListener 的话，任何监听器加上一个名字里带
+    # load / sync 的方法都会被报成「滚动触底加载」。
+    is_scrolling = re.search(r'ScrollController|ScrollNotification|scrollController|'
+                             r'maxScrollExtent|extentAfter|\.position\b|\.pixels\b', clean)
+    if is_scrolling and has_net and \
+            re.search(r'addListener|onNotification|NotificationListener', clean):
         if not re.search(r'_?(is)?(loading|fetching|busy|requesting|inFlight)\b', clean, re.I):
             m = re.search(r'addListener|onNotification|NotificationListener', clean)
             results['net_concurrency'].append({
@@ -730,8 +735,14 @@ def analyse_file(path: str, rel: str, results: dict):
             target, cb = m.group(1), m.group(2).strip()
             ln = line_of(clean, offset + m.start())
             anon = cb.startswith('(') or cb.startswith('{') or cb == ''
-            removed = bool(re.search(re.escape(target.split('.')[-1]) + r'\s*\.\s*removeListener',
-                                     body))
+            removed = bool(re.search(re.escape(target.split('.')[-1])
+                                     + r'\s*[?!]*\s*\.\s*removeListener', body))
+            # 同一个回调在类里被 removeListener 过，也算配对：接收者常常换了名字
+            # （`data.visibility.addListener(_onChange)` 存进 `_visibility` 后再
+            # `_visibility?.removeListener(_onChange)`），只比接收者会全部误报。
+            if not removed and re.fullmatch(r'[\w.]+', cb):
+                removed = bool(re.search(r'removeListener\s*\(\s*' + re.escape(cb) + r'\s*[,)]',
+                                         body))
             if anon:
                 results['listener'].append({
                     'file': rel, 'line': ln, 'class': cname, 'target': target,
@@ -773,8 +784,13 @@ def analyse_file(path: str, rel: str, results: dict):
                         'note': 'FutureBuilder/StreamBuilder 的数据源在 build 内创建，每次 rebuild 都会重新发起'})
 
         # 静态字段持有短生命周期对象
-        for m in re.finditer(r'\bstatic\s+[\w<>?, ]*\b(BuildContext|State|GlobalKey|Widget)\b',
-                             body):
+        # 结尾要求 `名字 =` 或 `名字;`：没有这一段的话，返回 Widget 的 static **方法**
+        # （`static List<Widget> wrapChildren(...)`）也会被当成字段报出来。
+        # 先取「static 到 = 或 ; 之前」的整段声明，再在 Python 里判断——把两个条件
+        # 写进同一个正则会让相邻的贪婪量词互相回溯，大文件上要跑几十秒。
+        for m in re.finditer(r'\bstatic\s+([^;=(){}\n]{1,160}?)\s*(?==[^=>]|;)', body):
+            if not re.search(r'\b(BuildContext|State|GlobalKey|Widget)\b', m.group(1)):
+                continue
             results['static_hold'].append({
                 'file': rel, 'line': line_of(clean, offset + m.start()), 'class': cname,
                 'snippet': m.group(0).strip(),
@@ -810,7 +826,8 @@ def analyse_file(path: str, rel: str, results: dict):
 
     # 无上限的静态缓存
     for m in re.finditer(r'\bstatic\s+(?:final|late\s+final|const)?\s*'
-                         r'(Map|List|Set|HashMap|LinkedHashMap)\s*<[^;={}]{0,120}>\s*(\w+)',
+                         r'(Map|List|Set|HashMap|LinkedHashMap)\s*<[^;={}]{0,120}>\s*(\w+)'
+                         r'\s*(?==|;)',      # 排除返回集合的 static 方法
                          clean):
         coll, name = m.group(1), m.group(2)
         if re.search(r'\bconst\b', clean[max(0, m.start() - 40):m.start() + 40]):
@@ -835,12 +852,29 @@ def analyse_file(path: str, rel: str, results: dict):
                 'note': '对枚举 switch 带 default 兜底，新增枚举值时编译器不再报错，会静默走 default'})
 
     # 未被引用的私有成员（同文件内只出现一次 = 只有声明）
-    for m in re.finditer(r'\n\s*(?:static\s+)?(?:final\s+|const\s+)?[\w<>?, \[\]]+\s+'
-                         r'(_\w+)\s*[({=;]', clean):
+    #
+    # 逐行匹配，不在整份文本上跑：`clean` 里注释已被抹成等长空格，大段文档注释会
+    # 变成几千个连续空白，而原先的写法里 `\s*`、含空格的字符类、`\s+` 三段都能吃
+    # 空白，回溯是立方级的——一个注释多的 900 行文件要跑一分多钟。
+    decl = re.compile(r'(?:static\s+)?(?:late\s+)?(?:final\s+|const\s+|var\s+)?'
+                      r'[\w<>?,\[\]]+(?:\s*,\s*[\w<>?\[\]]+)*\s+(_\w+)\s*[({=;]')
+    not_a_type = ('return', 'await', 'yield', 'throw', 'new', 'else', 'case', 'in', 'is', 'as')
+    # `part` 拆出来的文件共享同一个库的私有作用域：声明在这个文件、引用在另一个
+    # 文件是常态（层状态放一个 part、用它的 State 放另一个）。只看单文件会把它们
+    # 全报成死代码，而跨文件汇总又超出了这条规则的精度——宁可不报。
+    is_part_library = bool(re.search(r"^\s*part\s+(?:of\s+)?['\"\w]", raw, re.M))
+    for lm in re.finditer(r'^[ \t]*(\S[^\n]*)$', clean, re.M):
+        if is_part_library:
+            break
+        m = decl.match(lm.group(1))
+        if not m or lm.group(1).split(None, 1)[0] in not_a_type:
+            continue
         name = m.group(1)
-        if len(re.findall(r'(?<![\w.])' + re.escape(name) + r'\b', clean)) == 1:
+        # 前面允许是 `.`：同文件里另一个类经由对象访问（`delegate._flush`）、
+        # 或 tear-off 传参，都是真引用。早先把 `.` 也排除掉，这类全被报成死代码。
+        if len(re.findall(r'(?<![\w$])' + re.escape(name) + r'\b', clean)) == 1:
             results['dead_code'].append({
-                'file': rel, 'line': line_of(clean, m.start()), 'snippet': name,
+                'file': rel, 'line': line_of(clean, lm.start(1)), 'snippet': name,
                 'note': f'私有成员 {name} 在本文件内只出现声明处一次，疑似死代码'})
 
     # 图片解码
@@ -949,7 +983,23 @@ SECTIONS = [
     ('initstate_context', '【规范】initState 中访问 InheritedWidget'),
     ('async_context', '【规范】await 后使用 context 且无 mounted 检查'),
     ('lint', '【规范 · P3】'),
+    ('sec_secret', '【安全 · 高优先级】硬编码的密钥 / 口令 / 令牌（证据已脱敏）'),
+    ('sec_file', '【安全 · 高优先级】不该进仓库或发布包的敏感文件'),
+    ('sec_transport', '【安全】明文传输与证书校验'),
+    ('sec_storage', '【安全】敏感数据明文落盘 / 进剪贴板'),
+    ('sec_log', '【隐私】日志与上报里的敏感字段'),
+    ('sec_pii', '【隐私】疑似真实个人信息、内网地址、开发者本机路径（证据已脱敏）'),
+    ('sec_crypto', '【安全】弱算法 / 写死的密钥与 IV / 不安全随机数'),
+    ('sec_webview', '【安全】WebView 与外部跳转'),
+    ('sec_injection', '【安全】拼接型注入（SQL / 路径 / 命令 / 脚本）'),
+    ('sec_debug', '【安全】调试后门与 release 下失效的校验'),
+    ('sec_privacy_api', '【隐私合规】采集个人信息的依赖与 API（确认在用户同意之后）'),
+    ('sec_platform', '【安全】平台配置（Manifest / Info.plist / 构建脚本）'),
+    ('sec_supply', '【供应链】依赖未锁定 / 被覆盖'),
 ]
+
+SECURITY_KEYS = {k for k, _ in SECTIONS if k.startswith('sec_')}
+SEC_SOURCE = {}      # rel -> {行号: 脱敏后的那一行}，安全线索的证据只从这里取
 
 
 def main():
@@ -959,10 +1009,14 @@ def main():
     ap.add_argument('--no-evidence', action='store_true',
                     help='不输出证据片段（默认输出，能省掉大量单独 Read）')
     ap.add_argument('--focus', required=True,
-                    choices=['memory', 'jank', 'net', 'structure', 'all'],
+                    choices=['memory', 'jank', 'net', 'structure', 'security', 'all'],
                     help='分析方向（必填，没有默认值——必须先问过用户）：'
                          'memory=崩溃与内存 jank=UI卡顿 net=网络与并发 '
-                         'structure=代码结构 all=全量')
+                         'structure=代码结构 security=安全与隐私 all=全量')
+    ap.add_argument('--only', nargs='+', metavar='PATH', default=None,
+                    help='只输出这些文件 / 目录前缀下的线索（相对 package 根）。'
+                         '用于「只看这次改动」：先 git diff --name-only 拿到文件清单再传进来。'
+                         '重复度等全局统计仍按全量算')
     args = ap.parse_args()
 
     root = os.path.abspath(args.package)
@@ -981,6 +1035,11 @@ def main():
                 analyse_file(p, os.path.relpath(p, root), results)
 
     results['long_file'] = results.pop('long_files', [])
+
+    # 安全与隐私：范围是整个 package 目录而不只是 lib/，证据脱敏，见 scan_security.py
+    if args.focus in ('security', 'all'):
+        import scan_security
+        scan_security.scan(root, results, SEC_SOURCE)
 
     # 重复代码块：逐字重复 + 结构重复（复制后改名）
     literal, structural, dup_lines = find_duplicates(results.pop('_norm', []))
@@ -1066,13 +1125,15 @@ def main():
         'net': {'net_concurrency', 'timer'},
         'structure': {'duplicate', 'struct_dup', 'dead_code', 'long_file', 'long_method',
                       'coupling', 'export_surface', 'enum_switch'},
+        'security': set(SECURITY_KEYS),
     }
     FOCUS_LABEL = {
         'memory': '① 崩溃与内存（资源泄漏、内存暴涨、销毁后仍在用、运行期崩溃）',
         'jank': '② UI 卡顿（主线程阻塞、setState 时机、rebuild 范围、组件与渲染开销）',
         'net': '③ 网络与并发（扇出、拦截器耗时、旧请求取消、大 JSON 解析、失败异常、竞态）',
         'structure': '④ 代码结构（精简、封装、解耦）',
-        'all': '⑤ 全量（以上全部 + 规范与 lint）',
+        'security': '⑤ 安全与隐私（硬编码凭据、个人信息、日志与存储、传输与加密、WebView、注入、后门、合规）',
+        'all': '⑥ 全量（以上全部 + 规范与 lint）',
     }
     allow = FOCUS_KEYS.get(args.focus)
     if allow is not None:
@@ -1094,6 +1155,11 @@ def main():
             seen.add(sig)
             deduped.append(h)
         hits = deduped
+        if args.only:
+            only = [p.rstrip('/') for p in args.only]
+            hits = [h for h in hits
+                    if any(h.get('file') == p or str(h.get('file', '')).startswith(p + '/')
+                           for p in only)]
         if not hits:
             continue
         total_hits += len(hits)
@@ -1104,7 +1170,12 @@ def main():
             extra = h.get('expect') or h.get('snippet') or h.get('target') or h.get('method') or ''
             cls = f'[{h["class"]}] ' if h.get('class') else ''
             print(f'  - {loc}  {cls}{extra}')
-            if not args.no_evidence:
+            if not args.no_evidence and key in SECURITY_KEYS:
+                # 安全线索只打脱敏后的那一行，绝不回退到原文——原文里可能就是密钥
+                masked = SEC_SOURCE.get(h['file'], {}).get(h.get('line'))
+                if masked:
+                    print(f'      {h["line"]:>4}| {masked}')
+            elif not args.no_evidence:
                 for ln in evidence(h['file'], h.get('line'), 0, 1):
                     print(ln)
                 # 释放类线索：把 dispose 原文一并打出，核实无需再开文件
@@ -1135,12 +1206,14 @@ def main():
         'duplicate': 'dup', 'struct_dup': 'dup', 'dead_code': 'dup',
         'initstate_context': 'early', 'async_context': 'norms', 'lint': 'norms',
     }
+    KEY_TOPIC.update({k: 'security' for k in SECURITY_KEYS})
     # 各方向必读的主题（不管扫描有没有命中，方向选定了这些就得读）
     FOCUS_TOPICS = {
         'memory': ['core', 'memory', 'timer', 'data', 'lint'],
         'jank': ['core', 'jank', 'early', 'excluded'],
         'net': ['core', 'net', 'timer'],
         'structure': ['core', 'dup', 'decouple'],
+        'security': ['core', 'security'],
         'all': ['core'],
     }
     topics = list(FOCUS_TOPICS.get(args.focus, ['core']))
@@ -1150,7 +1223,7 @@ def main():
             t = KEY_TOPIC.get(key)
             if results.get(key) and t and t not in topics:
                 topics.append(t)
-        for t in ('data', 'lint'):   # 这两类扫描抓不全，全量时始终要人工看
+        for t in ('data', 'lint', 'security'):   # 这几类扫描抓不全，全量时始终要人工看
             if t not in topics:
                 topics.append(t)
 
@@ -1159,6 +1232,14 @@ def main():
     print(f'  python3 {os.path.join(HERE, "ref.py")} {" ".join(topics)}')
     print('  一次调用取回全部所需章节；写报告前再取 template。')
     print('=' * 72)
+    meta = results.get('_sec_meta')
+    if meta:
+        print(f'安全扫描范围: 整个 package 目录下 {meta["files"]} 个文本文件'
+              f'（含 example/ test/ 与平台配置，不只 lib/）；'
+              + ('已对照 git 跟踪状态与提交历史。' if meta['git']
+                 else '不是 git 仓库，未能判断敏感文件是否入库。'))
+        print('安全线索的证据**已脱敏**。写报告时同样不许把完整的密钥 / 证件号抄进去，'
+              '用 ‹已脱敏› 占位。')
     print(f'共 {total_hits} 条线索。')
     print('提醒: 以上均为正则线索，误报是预期内的。写进报告前必须 Read 原文件确认，')
     print('      并排除 references/checklist.md「高频误报清单」中列出的情况。')

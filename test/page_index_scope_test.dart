@@ -5,31 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fl_page_lifecycle/fl_page_lifecycle.dart';
 
 void main() {
-  group('FlPageViewScope.indexOf', () {
-    testWidgets('returns null for a zero-length TabController', (tester) async {
-      final controller = TabController(length: 0, vsync: const TestVSync());
-      addTearDown(controller.dispose);
-
-      // length - 1 is -1, and num.clamp throws an ArgumentError when
-      // upperLimit < lowerLimit. Callers treat null as "not available yet".
-      expect(FlPageViewScope.indexOf(controller), isNull);
-    });
-
-    testWidgets('returns the current index for a normal TabController', (
-      tester,
-    ) async {
-      final controller = TabController(
-        length: 3,
-        initialIndex: 1,
-        vsync: const TestVSync(),
-      );
-      addTearDown(controller.dispose);
-
-      expect(FlPageViewScope.indexOf(controller), 1);
-    });
-  });
-
-  group('FlPageViewScope', () {
+  group('FlPageIndexScope', () {
     testWidgets('builds with a zero-length TabController without throwing', (
       tester,
     ) async {
@@ -40,7 +16,7 @@ void main() {
       // constructor is public and tabs loaded on demand start out empty.
       await tester.pumpWidget(
         MaterialApp(
-          home: FlPageViewScope(
+          home: FlPageIndexScope(
             pageIndex: 0,
             controller: controller,
             child: const SizedBox.shrink(),
@@ -56,17 +32,18 @@ void main() {
     ) async {
       final controller = TabController(length: 3, vsync: const TestVSync());
       addTearDown(controller.dispose);
+      final probes = <int, _ProbeState>{};
 
       await tester.pumpWidget(
         MaterialApp(
+          navigatorObservers: [FlRouteObserver()],
           home: TabBarView(
             controller: controller,
-            children: FlPageViewScope.wrapChildren(
+            children: FlPageIndexScope.wrapChildren(
               controller: controller,
-              children: const <Widget>[
-                SizedBox.shrink(),
-                SizedBox.shrink(),
-                SizedBox.shrink(),
+              children: <Widget>[
+                for (var i = 0; i < 3; i++)
+                  _Probe(onState: (state) => probes[i] = state),
               ],
             ),
           ),
@@ -74,13 +51,37 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(FlPageViewScope.indexOf(controller), 0);
+      expect(probes[0]!.currentPageIndex, 0);
 
       controller.animateTo(2);
       await tester.pumpAndSettle();
 
-      expect(FlPageViewScope.indexOf(controller), 2);
+      expect(probes[2]!.currentPageIndex, 2);
       expect(tester.takeException(), isNull);
     });
   });
+}
+
+/// 混入主 mixin 的子页，用来从外部读它看到的页码。
+class _Probe extends StatefulWidget {
+  const _Probe({required this.onState});
+
+  final void Function(_ProbeState state) onState;
+
+  @override
+  State<_Probe> createState() => _ProbeState();
+}
+
+class _ProbeState extends State<_Probe> with FlPageLifecycleMixin {
+  @override
+  bool get observePageIndex => true;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.onState(this);
+  }
+
+  @override
+  Widget build(BuildContext context) => const SizedBox.shrink();
 }

@@ -134,13 +134,4 @@ void main() {
       await sub.cancel();
     });
   });
-
-  group('FlLifecycleState', () {
-    test('exposes page resume/pause flags', () {
-      expect(FlLifecycleState.onPageResume.isPageResume, isTrue);
-      expect(FlLifecycleState.onPagePause.isPagePause, isTrue);
-      expect(FlLifecycleState.onPageStart.isPageResume, isFalse);
-      expect(FlLifecycleState.onPageStop.isPagePause, isFalse);
-    });
-  });
 }

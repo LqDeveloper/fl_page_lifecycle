@@ -2,7 +2,9 @@ import 'package:flutter/material.dart';
 
 import 'package:meta/meta.dart';
 
+import '../tracker/fl_tracker_hooks.dart';
 import 'fl_lifecycle_guard.dart';
+import 'fl_route_traits.dart';
 import 'lifecycle_route_aware.dart';
 
 /// 把 `Navigator` 的路由变化翻译成页面的 start / resume / pause / stop。
@@ -17,15 +19,23 @@ import 'lifecycle_route_aware.dart';
 /// )
 /// ```
 ///
-/// 嵌套 `Navigator` 需要各自注册一次，同一个 [instance] 可以复用。
+/// 本类是**单例**，因此只能挂在一个 `Navigator` 上。App 里存在多个同时存活的
+/// `Navigator`（go_router 的 `ShellRoute`、tab 内独立栈等）时，根 `Navigator`
+/// 用它，其余每一个各挂一个 `FlRouteObserverProxy`（见
+/// `fl_route_observer_proxy.dart`）——那里有原因与各框架的写法。
+///
+/// 这里有意写成代码块而不是 dartdoc 链接：本文件不 import 那个文件，
+/// 依赖方向只有 proxy → observer 一条，不成环。
+///
 /// 转场动画回调（`onPageEnterAnimationEnd` 等）不受影响，它们直接监听
 /// `ModalRoute.animation`。
 ///
 /// 语义上的两个要点：
 ///
 /// - **弹窗只 pause 不 stop**：上层 push 的是 `PopupRoute`（dialog /
-///   bottomSheet / PopupMenu）时，下方页面依然可见，因此只发 pause；关闭弹窗
-///   只发 resume。上层是普通路由才走 stop / start。
+///   bottomSheet / PopupMenu）或非不透明路由（`opaque: false`，如部分第三方
+///   底部弹层）时，下方页面依然可见，因此只发 pause；关闭时只发 resume。
+///   上层是不透明的普通路由才走 stop / start。
 /// - **只通知真正露出来的页面**：`pushAndRemoveUntil` / `popUntil` 的
 ///   `previousRoute` 常常仍被别的路由盖着，这类情况不会发出虚假的 start。
 class FlRouteObserver extends NavigatorObserver {
@@ -38,21 +48,33 @@ class FlRouteObserver extends NavigatorObserver {
 
   FlRouteObserver._();
 
-  final Map<Route<dynamic>, Set<LifecycleRouteAware>> _listeners =
-      <Route<dynamic>, Set<LifecycleRouteAware>>{};
+  /// 路由 → 该路由上的订阅者。
+  ///
+  /// 用 [Expando] 而不是 `Map`：键是**弱引用**。正常情况下条目由
+  /// [unsubscribe]（宿主 `dispose`）或路由出栈删掉，`Map` 也够用；但宿主的
+  /// `dispose` 若在调用 `super.dispose()` 之前抛了异常，退订就不会执行——而路由
+  /// 又没有经过 pop / remove 就结束了（嵌套 `Navigator` 被移除、整棵子树被替换）
+  /// 时，`Map` 会让这个全局单例永久留住那个路由和它上面的整个页面。
+  ///
+  /// `Expando` 的条目在路由本身不再被引用时随之回收（值里存的是宿主 `State`，
+  /// 它经由自己的路由委托反过来引用路由，也不会让路由存活），这条路径就不再泄漏。所有操作本来都是按路由查找，
+  /// 不需要遍历整张表，因此换成 `Expando` 没有功能上的损失。
+  final Expando<Set<LifecycleRouteAware>> _listeners =
+      Expando<Set<LifecycleRouteAware>>('fl_route_observer_listeners');
+
+  Set<LifecycleRouteAware>? _subscribersOf(Route<dynamic>? route) =>
+      route == null ? null : _listeners[route];
 
   /// 让 [routeAware] 开始接收 [route] 上的路由事件。
   ///
-  /// 由 `FlPageRouteDelegate` 在页面首次 `didChangeDependencies` 时调用；
+  /// 由 `FlPageRouteDelegate` 在页面首次 `didChangeDependencies` 时调用，
+  /// [routeAware] 就是宿主 `State` 本身；
   /// 同一个路由可以有多个订阅者（一个页面里放了多个 `FlPageLifecycleView` 时）。
-  /// 必须与 [unsubscribe] 配对，否则本表会一直持有对 `State` 的强引用。
+  /// 应与 [unsubscribe] 配对；漏了退订时，条目会在路由不再被引用后自动回收，
+  /// 见 [_listeners]。
   @internal
   void subscribe(ModalRoute route, LifecycleRouteAware routeAware) {
-    final subscribers = _listeners.putIfAbsent(
-      route,
-      () => <LifecycleRouteAware>{},
-    );
-    subscribers.add(routeAware);
+    (_listeners[route] ??= <LifecycleRouteAware>{}).add(routeAware);
   }
 
   /// 取消 [routeAware] 在 [route] 上的订阅。
@@ -70,7 +92,7 @@ class FlRouteObserver extends NavigatorObserver {
     }
     subscribers.remove(routeAware);
     if (subscribers.isEmpty) {
-      _listeners.remove(route);
+      _listeners[route] = null;
     }
   }
 
@@ -83,7 +105,7 @@ class FlRouteObserver extends NavigatorObserver {
   /// 各自演化的拷贝。
   ///
   /// [isPopup] 为 true（被移除的是 `PopupRoute`）时，下方页面只发 resume 不发
-  /// start：它被弹窗盖住时只收到过 pause、从未 stop，宿主的 `_hasAppeared` 仍是
+  /// start：它被弹窗盖住时只收到过 pause、从未 stop，宿主的 `isAppeared` 仍是
   /// true，此刻发 start 会被幂等判断整条吃掉，页面就再也收不到 resume。
   void _handleRouteGone(
     Route<dynamic> route,
@@ -91,7 +113,8 @@ class FlRouteObserver extends NavigatorObserver {
     required bool isPopup,
   }) {
     // remove route atomically: 通知后不再持有已离栈的 route
-    final subscribers = _listeners.remove(route)?.toList();
+    final subscribers = _listeners[route]?.toList();
+    _listeners[route] = null;
     if (subscribers != null) {
       for (final routeAware in subscribers) {
         // 逐个 guard：同一个路由上可能挂着多个订阅者（页面里放了多个
@@ -106,7 +129,7 @@ class FlRouteObserver extends NavigatorObserver {
     if (!_didBecomeVisible(previousRoute)) {
       return;
     }
-    final previousSubscribers = _listeners[previousRoute]?.toList();
+    final previousSubscribers = _subscribersOf(previousRoute)?.toList();
     if (previousSubscribers != null) {
       for (final routeAware in previousSubscribers) {
         // 同上，且这里还跨页面：上层页面的回调抛异常不该让下层页面收不到
@@ -121,7 +144,18 @@ class FlRouteObserver extends NavigatorObserver {
   @override
   void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) {
     super.didPop(route, previousRoute);
-    _handleRouteGone(route, previousRoute, isPopup: route is PopupRoute);
+    _handleRouteGone(
+      route,
+      previousRoute,
+      isPopup: flRouteKeepsBelowVisible(route),
+    );
+    // 钩子排在生命周期分发**之后**，每个回调只调一次。本类不知道钩子后面是
+    // 什么（统一上报在 tracker 里，由它自己挂上来），没人挂就什么都不做。
+    FlTrackerHooks.route?.didPop(
+      route,
+      previousRoute,
+      revealed: _didBecomeVisible(previousRoute),
+    );
   }
 
   /// [route] 是不是**真的**因为上面那个消失而露了出来。
@@ -146,14 +180,23 @@ class FlRouteObserver extends NavigatorObserver {
   @override
   void didRemove(Route route, Route? previousRoute) {
     super.didRemove(route, previousRoute);
-    _handleRouteGone(route, previousRoute, isPopup: route is PopupRoute);
+    _handleRouteGone(
+      route,
+      previousRoute,
+      isPopup: flRouteKeepsBelowVisible(route),
+    );
+    FlTrackerHooks.route?.didRemove(
+      route,
+      previousRoute,
+      revealed: _didBecomeVisible(previousRoute),
+    );
   }
 
   @override
   void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) {
     super.didPush(route, previousRoute);
-    final previousSubscribers = _listeners[previousRoute]?.toList();
-    final isPopup = route is PopupRoute;
+    final previousSubscribers = _subscribersOf(previousRoute)?.toList();
+    final isPopup = flRouteKeepsBelowVisible(route);
     if (previousSubscribers != null) {
       for (final routeAware in previousSubscribers) {
         FlLifecycleGuard.run(
@@ -161,12 +204,15 @@ class FlRouteObserver extends NavigatorObserver {
         );
       }
     }
+    assert(FlTrackerHooks.route != null || FlTrackerHooks.debugNoteMissed());
+    FlTrackerHooks.route?.didPush(route, previousRoute);
   }
 
   @override
   void didReplace({Route<dynamic>? newRoute, Route<dynamic>? oldRoute}) {
     super.didReplace(newRoute: newRoute, oldRoute: oldRoute);
     if (oldRoute == null) {
+      FlTrackerHooks.route?.didReplace(newRoute, oldRoute);
       return;
     }
     // pushReplacement: 旧路由立即从 _listeners 中移除并收到 stop。
@@ -174,5 +220,6 @@ class FlRouteObserver extends NavigatorObserver {
     // 栈顶，它下面那层仍然被新路由盖着，不该收到 start / resume；新路由自己的
     // start 由它的首帧回调发出。null 也让 isPopup 参数在这里不起作用。
     _handleRouteGone(oldRoute, null, isPopup: false);
+    FlTrackerHooks.route?.didReplace(newRoute, oldRoute);
   }
 }

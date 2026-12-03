@@ -1,3 +1,4 @@
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:fl_page_lifecycle/fl_page_lifecycle.dart';
 
@@ -38,36 +39,30 @@ class _EventBusPageState extends State<EventBusPage>
     super.initState();
     // 不需要保存返回值，dispose 时会自动 cancel。
     observeEvent<CounterEvent>(
-      (event) => log.log(
-        '收到 CounterEvent',
-        detail: '来自 ${event.from} · #${event.value}',
-      ),
+      (event) => log.log('收到 #${event.value}', detail: '来自${event.from}'),
     );
   }
 
   @override
   Widget build(BuildContext context) {
     return DemoScaffold(
+      doc: 'event_bus_page',
       title: 'FlStateEventBusMixin',
-      hint:
-          '订阅随 dispose 自动取消。事件是全局广播的——跳到第二页后从那边发事件，'
-          '本页已经 stop 但照样会收到，返回后看日志即可验证。',
+      hint: '订阅随 dispose 自动取消。事件全局广播：去第二页发事件，本页虽已 stop 也会收到。',
       log: log,
       actions: [
         DemoAction(
-          icon: Icons.campaign_outlined,
+          icon: CupertinoIcons.paperplane,
           label: '发布事件',
-          effect: 'dispatchEvent',
           onTap: () {
             _sent++;
-            log.log('发布 CounterEvent', detail: '#$_sent');
+            log.log('发出 #$_sent');
             dispatchEvent(CounterEvent('第一页', _sent));
           },
         ),
         DemoAction(
-          icon: Icons.arrow_forward,
-          label: '跳转第二页',
-          effect: '从那边发事件试试',
+          icon: CupertinoIcons.arrow_up_right_square,
+          label: '去第二页',
           onTap: () => Navigator.of(
             context,
           ).push(MaterialPageRoute<void>(builder: (_) => const _SecondPage())),
@@ -96,34 +91,30 @@ class _SecondPageState extends State<_SecondPage>
   void initState() {
     super.initState();
     observeEvent<CounterEvent>(
-      (event) => log.log(
-        '收到 CounterEvent',
-        detail: '来自 ${event.from} · #${event.value}',
-      ),
+      (event) => log.log('收到 #${event.value}', detail: '来自${event.from}'),
     );
   }
 
   @override
   Widget build(BuildContext context) {
     return DemoScaffold(
-      title: 'FlStateEventBusMixin · 第二页',
-      hint: '从这里发事件，第一页（已 stop）同样会收到。返回后对比两边的日志。',
+      doc: 'event_bus_page',
+      title: '第二页',
+      hint: '从这里发事件，第一页也会收到。返回后对比两边的日志。',
       log: log,
       actions: [
         DemoAction(
-          icon: Icons.campaign_outlined,
+          icon: CupertinoIcons.paperplane,
           label: '发布事件',
-          effect: '两页都会收到',
           onTap: () {
             _sent++;
-            log.log('发布 CounterEvent', detail: '#$_sent');
+            log.log('发出 #$_sent');
             dispatchEvent(CounterEvent('第二页', _sent));
           },
         ),
         DemoAction(
-          icon: Icons.arrow_back,
+          icon: CupertinoIcons.arrow_left,
           label: '返回',
-          effect: '本页订阅随之解绑',
           onTap: () => Navigator.of(context).pop(),
         ),
       ],

@@ -8,7 +8,7 @@
 ///
 /// 普通页面 push 进入（非 PageView）：
 /// ```
-/// onPageInit → onPageContextReady → onPageEnterAnimationStart(不保证)
+/// onPageInit → onPageContextReady → onPageEnterAnimationStart(不保证，见该事件)
 ///            → onPagePostFrame → onPageStart → onPageResume
 ///            → onPageEnterAnimationEnd
 /// ```
@@ -23,7 +23,8 @@
 /// onPagePause → onPageStop  ...  onPageStart → onPageResume
 /// ```
 ///
-/// 被弹窗（`PopupRoute`）覆盖后再关闭：
+/// 被弹窗覆盖后再关闭（「弹窗」指 `PopupRoute`，以及 `opaque: false` 的
+/// 非不透明路由——两者盖上来时下层页面都仍在屏幕上，下文同）：
 /// ```
 /// onPagePause  ...  onPageResume
 /// ```
@@ -38,14 +39,18 @@
 /// 其中 `onPageLeaveAnimationStart` 与 `onPagePause` / `onPageStop`
 /// 都发生在动画开始的那一刻，三者的先后顺序不作保证。
 ///
-/// iOS 侧滑返回拖到一半放弃（页面并未退出，只有动画事件）：
+/// iOS 侧滑返回（Cupertino 风格的返回手势）：
 /// ```
-/// onPageLeaveAnimationStart → onPageEnterAnimationStart
-///                           → onPageEnterAnimationEnd
+/// 开始拖动：        onPageEnterAnimationStart
+/// 拖到一半放弃：    → onPageEnterAnimationEnd
+/// 松手、确定返回：  → 与上面「自身 pop 退出」相同，从 onPageLeaveAnimationStart 开始
 /// ```
-/// 页面始终没有 pop，因此不会发出 pause / stop，
-/// `onPageLeaveAnimationStart` 之后也不一定跟着 `onPageLeaveAnimationEnd`。
-/// `onPageDispose` 是最后一个事件，其后 stream 立即关闭。
+/// 开始拖动时收到的是**入场**开始，不是退场开始：手势直接改动画的值，
+/// `AnimationController` 沿用入场时的方向（forward），状态从 `completed` 变成
+/// `forward`。放弃时没有 pop，不会发出 pause / stop。松手决定返回时手势调用
+/// `Navigator.pop`，此后与点返回键一样，`onPageLeaveAnimationStart` 在松手那一刻
+/// 发出。以上是 Flutter 3.47 的实测行为，取决于框架实现，不是契约。
+/// `onPageDispose` 是最后一个事件，其后不会再发出任何生命周期事件。
 enum FlLifecycleState {
   /// 页面初始化 —— `State.initState` 中发出。
   ///
@@ -71,7 +76,7 @@ enum FlLifecycleState {
   /// 此时失效的只有**由路由变化驱动的**那部分：被覆盖 / 被揭开时的
   /// start / resume / pause / stop，以及两个转场动画事件。
   ///
-  /// 首帧的 [onPageStart] / [onPageResume] 与 `dispose` 时补发的
+  /// 首帧的 [onPageStart] / [onPageResume] 与移出树时（`State.deactivate`）补发的
   /// [onPagePause] / [onPageStop] **照常发出**——首帧的可见性门禁只在
   /// 已拿到 `ModalRoute` 时才生效。因此把 mixin 混入一个不在路由中的
   /// Widget 仍然有意义：能拿到「这个 Widget 活着的这段时间」的成对启停。
@@ -97,16 +102,29 @@ enum FlLifecycleState {
 
   /// 入场转场动画开始播放 —— 路由动画进入 `AnimationStatus.forward`。
   ///
-  /// **首次 push 入场时不保证收到**：动画监听器在 [onPageContextReady]
-  /// （首次 `didChangeDependencies`）中才绑定到 `ModalRoute.animation`，
-  /// 而 Navigator 在更早的 `didPush` 里就可能已把动画推进到 `forward`——
-  /// 状态变更若发生在绑定之前就收不到，是否触发取决于该帧的具体时序。
-  /// **不要依赖它做首屏逻辑**，需要「入场开始」这个时机请用 [onPageInit]
-  /// 或 [onPageContextReady]。
+  /// **首次 push 入场时收不收得到，取决于路由所在的 Navigator**：
   ///
-  /// 实际能收到的主要场景是**动画中途折返**：iOS 侧滑返回手势拖到一半放弃，
-  /// 动画由 `reverse` 回到 `forward`，此时发出本事件，随后是
-  /// [onPageEnterAnimationEnd]。
+  /// - **收得到**：`PageRoute`（`MaterialPageRoute` / `CupertinoPageRoute` 等）
+  ///   push 到挂了 `HeroController` 的 Navigator 上——`MaterialApp` /
+  ///   `CupertinoApp` 的根 Navigator 默认就有。Hero 动画要先在屏幕外布局一帧，
+  ///   这一帧里 `ModalRoute.animation` 暂时指向一条恒为 `completed` 的动画；
+  ///   监听器正是在这一帧（[onPageContextReady]）绑上的，随后切回真正的转场
+  ///   动画，状态由 `completed` 变成 `forward`，于是发出本事件，时机早于
+  ///   [onPagePostFrame]。
+  /// - **收不到**：没有 `HeroController` 的嵌套 Navigator（没包
+  ///   `HeroControllerScope`）里的页面，以及 dialog、bottom sheet 这类
+  ///   `PopupRoute`。Navigator 在 `didPush` 里同步把动画推进到 `forward`，
+  ///   监听器绑上时状态已经是 `forward`，没有变化可报。
+  ///
+  /// 这是 Flutter 内部时序的副作用，不是契约，以后的版本可能变化。
+  /// **不要依赖它做首屏逻辑**：需要「入场开始」这个时机请用 [onPageInit]
+  /// 或 [onPageContextReady]；需要「入场结束」用 [onPageEnterAnimationEnd]，
+  /// 它在上面两种情况下都会发出。
+  ///
+  /// 除首次入场外，**iOS 侧滑返回开始拖动时**也会收到本事件：手势直接改动画的
+  /// 值，方向沿用入场时的 `forward`，状态由 `completed` 变回 `forward`。所以它
+  /// 在这里的意思是「用户开始往外拖」，不是页面在入场。拖到一半放弃，随后是
+  /// [onPageEnterAnimationEnd]；松手确定返回，随后是 [onPageLeaveAnimationStart]。
   ///
   /// 与 [onPageStart] 无关：本事件只反映路由转场动画的状态，
   /// 不参与可见性状态机，也没有任何幂等保证。
@@ -114,14 +132,17 @@ enum FlLifecycleState {
 
   /// 页面变为可见。
   ///
-  /// 内部由 `_hasAppeared` 标志位保证幂等：已处于可见状态时重复触发会被忽略。
-  /// 发出后会**立即接着发出** [onPageResume]。
+  /// 内部由 `isAppeared` 标志位保证幂等：已处于可见状态时重复触发不会再发出
+  /// 本事件；若此刻页面处于 pause，只补发一次 [onPageResume]（见该事件的
+  /// 触发来源）。发出后会**立即接着发出** [onPageResume]。
   ///
   /// 触发来源：
   /// - 首帧渲染完成（非 PageView 场景，页面首次显示）
   /// - 上层普通页面 pop（`FlRouteObserver.didPop`，被 pop 的不是 `PopupRoute`）
   /// - 上层页面被 `removeRoute` 移除（`didRemove`）
-  /// - PageView 场景：滑动到 `pageIndex` 对应的页
+  /// - PageView 场景：翻页**停**在 `pageIndex` 对应的页上。是停下来的那一刻
+  ///   而不是滑过半页的那一刻，被 `animateToPage` 掠过去的中间页因此不会触发，
+  ///   见 `FlPageIndexScope` 的「提交时机」一节
   ///
   /// **不触发**：上层被 push 的是 `PopupRoute`（弹窗）时，
   /// 下方页面从未 stop 过，因此关闭弹窗只会发 [onPageResume]。
@@ -129,13 +150,16 @@ enum FlLifecycleState {
 
   /// 页面变为可交互（获得焦点）。
   ///
-  /// 内部由 `_hasResume` 标志位保证幂等。
+  /// 内部由 `isResumed` 标志位保证幂等。
   /// 适合：恢复动画、恢复计时器、刷新数据、埋点页面曝光。
   ///
   /// 触发来源：
   /// - 紧随 [onPageStart] 之后自动发出
   /// - 上层 `PopupRoute`（dialog / bottomSheet 等）被 pop，
-  ///   且本页仍处于可见状态（`_hasAppeared == true`）
+  ///   且本页仍处于可见状态（`isAppeared == true`）
+  /// - 弹窗开着时被 `pushReplacement` / `pushAndRemoveUntil` 换成普通路由，
+  ///   该路由随后被 pop：本页从未 stop 过，此刻收到的路由事件是 start，
+  ///   按 resume 补发，[onPageStart] 不会重复发出
   onPageResume,
 
   /// 入场转场动画播放完毕 —— 路由动画进入 `AnimationStatus.completed`。
@@ -147,24 +171,26 @@ enum FlLifecycleState {
   /// 推迟到转场动画结束后执行，避免掉帧。
   ///
   /// 可能重复发出：iOS 侧滑返回手势中途放弃时，动画会
-  /// `reverse → forward → completed`，本事件会再次发出。
+  /// `completed → forward → completed`，本事件会再次发出。因此放在这里的网络请求、
+  /// 埋点上报**必须自己做幂等或去重**——否则一个常见的 iOS 手势就会让它执行两遍。
   onPageEnterAnimationEnd,
 
   /// 页面失去交互焦点，但**可能仍然可见**。
   ///
-  /// 内部由 `_hasResume` 标志位保证幂等：未处于 resume 状态时不发出。
+  /// 内部由 `isResumed` 标志位保证幂等：未处于 resume 状态时不发出。
   /// 适合：暂停动画 / 视频、停止计时器、结束页面停留时长统计。
   ///
   /// 触发来源：
   /// - 上层 push 了 `PopupRoute`（弹窗、bottomSheet、PopupMenu）——
   ///   此时页面依然可见，**只**发出本事件，不会发出 [onPageStop]
   /// - 作为 [onPageStop] 的前置步骤自动发出（见下）
-  /// - `State.dispose` 中，若页面仍处于 resume 状态则补发
+  /// - Widget 被移出树时（`State.deactivate`），若页面仍处于 resume 状态则补发，
+  ///   见 [onPageStop]
   onPagePause,
 
   /// 页面完全不可见。
   ///
-  /// 内部由 `_hasAppeared` 标志位保证幂等。
+  /// 内部由 `isAppeared` 标志位保证幂等。
   /// **发出前会先自动补发 [onPagePause]**（若当前仍处于 resume 状态），
   /// 因此订阅者总能拿到成对的 pause / stop。
   ///
@@ -173,25 +199,31 @@ enum FlLifecycleState {
   /// - 自身被 pop（`didPop`）
   /// - 自身被 `removeRoute` 移除（`didRemove`）
   /// - 自身被 `pushReplacement` 替换（`didReplace` 的 oldRoute）
-  /// - PageView 场景：从 `pageIndex` 对应的页滑走
-  /// - `State.dispose` 中，若页面仍处于可见状态则补发
+  /// - PageView 场景：翻页停在了别的页上（同上，是停下来的那一刻；半途放弃的
+  ///   拖动不会触发）
+  /// - Widget 被移出树时（`State.deactivate`），若页面仍处于可见状态则补发
+  ///
+  /// **最后一种来源**：条件渲染、不保活的翻页子页被翻走、tab 内容被替换，走的都是
+  /// 它。补发放在 `deactivate` 而不是 `dispose`，所以回调里仍可用 `context` 查
+  /// `InheritedWidget`；回调里的 `setState` 由 mixin 兜住，只执行赋值、不再请求
+  /// 重建，不会抛。带 `GlobalKey` 的 Widget 换父节点时也会经过这里，随后重新收到
+  /// [onPageStart] / [onPageResume]。
   onPageStop,
 
   /// 退场转场动画开始播放 —— 路由动画进入 `AnimationStatus.reverse`。
   ///
   /// 触发来源：
   /// - 自身被 pop / `maybePop`，退场动画开始反向播放；
-  /// - iOS 侧滑返回手势开始拖动（此时尚未确定会不会真的返回）。
+  /// - iOS 侧滑返回手势**松手、确定返回**的那一刻（手势调用 `Navigator.pop`，
+  ///   之后与点返回键相同）。**开始拖动时不发本事件**，发的是
+  ///   [onPageEnterAnimationStart]；拖到一半放弃则一直不发。
   ///
   /// 时机上与 [onPageStop] 基本同时（`didPop` 在动画**开始**时发出 stop），
   /// 但两者互相独立，先后顺序不作保证。
   ///
-  /// **不代表页面一定会退出**：侧滑手势中途放弃时，动画会
-  /// `reverse → forward → completed`，后续收到的是
-  /// [onPageEnterAnimationStart] / [onPageEnterAnimationEnd]，
-  /// 而**不是** [onPageLeaveAnimationEnd]。因此不要在本事件里做
-  /// 释放资源、上报离开埋点这类不可逆操作——那些应放在
-  /// [onPageLeaveAnimationEnd] 或 [onPageDispose]。
+  /// 释放资源、上报离开埋点这类不可逆操作仍建议放在 [onPageLeaveAnimationEnd] 或
+  /// [onPageDispose]：本事件只反映动画状态，自定义转场或以后的 Flutter 版本里
+  /// 动画可能中途折返，那时它之后未必跟着 [onPageLeaveAnimationEnd]。
   ///
   /// 同样依赖 [onPageContextReady] 时绑定的动画监听器，
   /// 无 `ModalRoute` 或无 `animation` 时不发出。
@@ -262,10 +294,9 @@ enum FlLifecycleState {
   /// `paused`（真正进入后台）再回来才发出，
   /// `inactive → resumed` 这类短暂中断会被过滤掉。
   ///
-  /// 另有一次**冷启动补发**：`FlLifecycleManager` 首次被订阅时，
-  /// 若 App 已处于 resumed 状态，会通过 microtask 补发一次 `true`，
-  /// 保证订阅者不漏掉初始前台事件。由于补发标志位是全局的，
-  /// 这次补发只有**首个触发订阅的页面**能收到。
+  /// 订阅时 App 已在前台的，**不会**补发初始事件——这是事件不是状态，
+  /// 判断当前在不在前台请读 `isForeground`。唯一的例外是订阅早于 App 的
+  /// 首次 resumed（冷启动极早期），那一次 resumed 会发出。
   ///
   /// 适合：回到前台刷新列表、重新校验登录态、恢复轮询。
   onAppForeground,
@@ -279,12 +310,6 @@ enum FlLifecycleState {
   ///
   /// 会广播给所有存活页面，包括当前不可见的页面。
   onAppBackground;
-
-  /// 是否为页面可交互事件（[onPageResume]）
-  bool get isPageResume => this == FlLifecycleState.onPageResume;
-
-  /// 是否为页面失焦事件（[onPagePause]）
-  bool get isPagePause => this == FlLifecycleState.onPagePause;
 
   /// 是否为 App 维度的事件
   bool get isAppEvent => const <FlLifecycleState>{

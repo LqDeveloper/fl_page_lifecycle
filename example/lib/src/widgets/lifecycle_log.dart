@@ -2,55 +2,128 @@ import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:fl_page_lifecycle/fl_page_lifecycle.dart';
 
-/// 一条生命周期事件记录。
+import 'demo_theme.dart';
+
+/// 日志里一行的种类，决定它的颜色。
+enum LogKind {
+  /// 点了某个操作：日志里的分段标题，后面跟着这次操作引出的事件。
+  mark,
+
+  /// 变得可见 / 可交互：start、resume。
+  shown,
+
+  /// 被遮住 / 离开：pause、stop。
+  hidden,
+
+  /// 转场动画。
+  animation,
+
+  /// App 前后台。
+  app,
+
+  /// init、contextReady 这类只发一次的准备事件。
+  setup,
+
+  /// 其余自定义消息（收到事件、读到的状态……）。
+  info,
+}
+
+/// 日志里的一行。
 class LifecycleLogEntry {
-  LifecycleLogEntry(this.event, {this.detail, this.tag})
-    : time = DateTime.now();
+  LifecycleLogEntry({
+    required this.kind,
+    required this.label,
+    this.detail,
+    this.tag,
+  }) : time = DateTime.now();
 
-  /// 事件名，如 `onPageStart`。
-  final String event;
+  final LogKind kind;
 
-  /// 附加信息，如路由名、页码变化。
+  /// 展示的文字：事件用短名（`start`、`enterEnd`），分段标题用操作名。
+  final String label;
+
+  /// 补充说明，灰色小字。
   final String? detail;
 
-  /// 来源标记，嵌套场景用来区分是哪一层发出的。
+  /// 来源，多个页面共用一份日志时用来区分是谁发的。
   final String? tag;
 
   final DateTime time;
 
-  String get formattedTime {
-    String pad(int n, [int width = 2]) => n.toString().padLeft(width, '0');
-    return '${pad(time.hour)}:${pad(time.minute)}:${pad(time.second)}'
-        '.${pad(time.millisecond, 3)}';
+  String get clock {
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${two(time.hour)}:${two(time.minute)}:${two(time.second)}';
   }
 }
 
-/// 事件日志的数据源。
+/// 回调名 → 日志里的短名。
 ///
-/// [log] 同时做两件事：追加到列表供 [LifecycleLogPanel] 展示，
-/// 以及 `debugPrint` 到终端——两种观察方式都保留。
+/// 去掉 `onPage` / `onRoute` 这些前缀之后，一行只剩真正有信息量的那个词，
+/// 一眼就能扫出 start → resume → pause → stop 的节奏。
+const _shortNames = <String, String>{
+  'onPageInit': 'init',
+  'onPageContextReady': 'contextReady',
+  'onPagePostFrame': 'postFrame',
+  'onPageReassemble': 'reassemble',
+  'onPageStart': 'start',
+  'onPageResume': 'resume',
+  'onPagePause': 'pause',
+  'onPageStop': 'stop',
+  'onPageDispose': 'dispose',
+  'onPageEnterAnimationStart': 'enterStart',
+  'onPageEnterAnimationEnd': 'enterEnd',
+  'onPageLeaveAnimationStart': 'leaveStart',
+  'onPageLeaveAnimationEnd': 'leaveEnd',
+  'onAppResume': 'app resumed',
+  'onAppInactive': 'app inactive',
+  'onAppPause': 'app paused',
+  'onAppForeground': 'foreground',
+  'onAppBackground': 'background',
+  'onRouteStart': 'start',
+  'onRouteResume': 'resume',
+  'onRoutePause': 'pause',
+  'onRouteStop': 'stop',
+  'onRouteParam': 'routeParam',
+};
+
+LogKind _kindOf(String event) {
+  if (event.contains('Animation')) return LogKind.animation;
+  if (event.startsWith('onApp')) return LogKind.app;
+  if (event.endsWith('Start') || event.endsWith('Resume')) return LogKind.shown;
+  if (event.endsWith('Pause') || event.endsWith('Stop')) return LogKind.hidden;
+  if (_shortNames.containsKey(event)) return LogKind.setup;
+  return LogKind.info;
+}
+
+/// 一块日志面板的数据源。同时 `debugPrint` 到终端，两边看到的是同一份内容。
 class LifecycleLogController extends ChangeNotifier {
   LifecycleLogController({required this.name, this.maxEntries = 200});
 
-  /// 页面名，用作终端输出的前缀。
+  /// 终端输出的前缀。
   final String name;
 
-  /// 最多保留多少条，超出后丢弃最旧的。
+  /// 最多保留多少行，超出后丢掉最旧的。
   final int maxEntries;
 
   final List<LifecycleLogEntry> entries = <LifecycleLogEntry>[];
 
+  /// 记一个生命周期事件或一条消息。
+  ///
+  /// [event] 是回调名（`onPageStart`）时自动换成短名并上色；其余文字原样显示。
   void log(String event, {String? detail, String? tag}) {
-    final entry = LifecycleLogEntry(event, detail: detail, tag: tag);
-    entries.add(entry);
-    if (entries.length > maxEntries) {
-      entries.removeAt(0);
-    }
-    debugPrint(
-      '[${entry.formattedTime}][${tag == null ? name : '$name/$tag'}] '
-      '$event${detail == null ? '' : ' — $detail'}',
+    _add(
+      LifecycleLogEntry(
+        kind: _kindOf(event),
+        label: _shortNames[event] ?? event,
+        detail: detail,
+        tag: tag,
+      ),
     );
-    _notify();
+  }
+
+  /// 记一个分段标题：用户点了 [action]。之后的事件都归在它下面。
+  void mark(String action) {
+    _add(LifecycleLogEntry(kind: LogKind.mark, label: action));
   }
 
   void clear() {
@@ -58,9 +131,23 @@ class LifecycleLogController extends ChangeNotifier {
     _notify();
   }
 
-  /// `onPageInit` / `onPageContextReady` 这些事件是在 build / layout 期间发出的，
-  /// 此时直接 `notifyListeners` 会让面板撞上「构建期间 markNeedsBuild」，
-  /// 推到帧末再刷新。
+  void _add(LifecycleLogEntry entry) {
+    entries.add(entry);
+    if (entries.length > maxEntries) {
+      entries.removeAt(0);
+    }
+    final source = entry.tag == null ? name : '$name/${entry.tag}';
+    debugPrint(
+      entry.kind == LogKind.mark
+          ? '[$name] ── ${entry.label}'
+          : '[$source] ${entry.label}'
+                '${entry.detail == null ? '' : '  ${entry.detail}'}',
+    );
+    _notify();
+  }
+
+  /// `init` / `contextReady` 是在 build 期间发出的，此时直接通知会让面板撞上
+  /// 「构建期间 markNeedsBuild」，推到帧末再刷新。
   void _notify() {
     if (SchedulerBinding.instance.schedulerPhase ==
         SchedulerPhase.persistentCallbacks) {
@@ -81,44 +168,60 @@ class LifecycleLogController extends ChangeNotifier {
   }
 }
 
-/// 把 `FlPageLifecycleMixin` 的全部事件接到 [log] 上。
+/// 四个可见性事件。
 ///
-/// `onLifecycleStateChanged` 会收到 18 个枚举事件中的每一个，因此不必逐个覆写
-/// `onPageStart` / `onPageResume`……
+/// 只演示「按页码 / 按路由显示与隐藏」的页面（PageView、IndexedStack、多
+/// Navigator）把 [DemoLogMixin.loggedStates] 设成它，免得 init、动画这些事件
+/// 冲淡 start / stop 的配对。想看全部事件请去 `FlPageLifecycleMixin` 那一页。
+const visibilityStates = <FlLifecycleState>{
+  FlLifecycleState.onPageStart,
+  FlLifecycleState.onPageResume,
+  FlLifecycleState.onPagePause,
+  FlLifecycleState.onPageStop,
+};
+
+/// 把 `FlPageLifecycleMixin` 的事件接到 [log] 上。
+///
+/// `onLifecycleStateChanged` 会收到 18 个事件中的每一个，不必逐个覆写回调。
 mixin DemoLogMixin<T extends StatefulWidget>
     on State<T>, FlPageLifecycleMixin<T> {
   LifecycleLogController get log;
 
-  /// 嵌套场景（PageView 里再套 TabBarView）用它区分事件来源。
+  /// 多个页面共用一份日志时，用它区分来源。
   String? get logTag => null;
+
+  /// 只记录这些事件；为 null（默认）表示全记。
+  Set<FlLifecycleState>? get loggedStates => null;
 
   @override
   void onLifecycleStateChanged(FlLifecycleState state) {
     super.onLifecycleStateChanged(state);
+    final allowed = loggedStates;
+    if (allowed != null && !allowed.contains(state)) {
+      return;
+    }
     log.log(state.name, tag: logTag);
   }
 }
 
-/// 事件配色：一眼看出可见性变化的方向。
-Color _colorOf(String event, ColorScheme scheme) {
-  if (event.contains('Animation')) return const Color(0xFF1565C0);
-  if (event.startsWith('onApp')) return const Color(0xFF6A1B9A);
-  if (event.endsWith('Start') || event.endsWith('Resume')) {
-    return const Color(0xFF2E7D32);
-  }
-  if (event.endsWith('Pause') || event.endsWith('Stop')) {
-    return const Color(0xFFE65100);
-  }
-  return scheme.onSurfaceVariant;
-}
+/// 每种事件左侧圆点的颜色。
+Color _dotColor(LogKind kind, DemoColors c) => switch (kind) {
+  LogKind.shown => c.green,
+  LogKind.hidden => c.orange,
+  LogKind.animation => c.tint,
+  LogKind.app => c.purple,
+  LogKind.setup => c.tertiaryLabel,
+  LogKind.info => c.indigo,
+  LogKind.mark => c.secondaryLabel,
+};
 
-/// 实时事件日志面板：新事件从底部追加，自动滚动到最新一条。
+/// 实时日志：一个 iOS 分组，一行一条事件，新的一行追加在底部并自动滚到最新。
 class LifecycleLogPanel extends StatefulWidget {
   const LifecycleLogPanel({super.key, required this.controller, this.title});
 
   final LifecycleLogController controller;
 
-  /// 面板标题，默认「事件日志」。
+  /// 分组标题，默认「日志」。
   final String? title;
 
   @override
@@ -145,144 +248,211 @@ class _LifecycleLogPanelState extends State<LifecycleLogPanel> {
   void _scrollToEnd() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!_scrollController.hasClients) return;
-      _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
+      _scrollController.animateTo(
+        _scrollController.position.maxScrollExtent,
+        duration: const Duration(milliseconds: 200),
+        curve: Curves.easeOut,
+      );
     });
   }
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
+    final c = DemoColors.of(context);
 
-    return Container(
-      decoration: BoxDecoration(
-        color: scheme.surfaceContainerLow,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: scheme.outlineVariant),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: ListenableBuilder(
-        listenable: widget.controller,
-        builder: (context, _) {
-          final entries = widget.controller.entries;
-          return Column(
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 10, 8, 6),
-                child: Row(
-                  children: [
-                    Icon(
-                      Icons.terminal,
-                      size: 16,
-                      color: scheme.onSurfaceVariant,
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        widget.title ?? '事件日志',
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.labelLarge?.copyWith(
-                          color: scheme.onSurfaceVariant,
+    return ListenableBuilder(
+      listenable: widget.controller,
+      builder: (context, _) {
+        final entries = widget.controller.entries;
+        final count = entries.where((e) => e.kind != LogKind.mark).length;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            GroupedHeader(
+              text: count == 0
+                  ? (widget.title ?? '日志')
+                  : '${widget.title ?? '日志'} · $count',
+              trailing: entries.isEmpty
+                  ? null
+                  : GestureDetector(
+                      onTap: widget.controller.clear,
+                      behavior: HitTestBehavior.opaque,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        child: Text(
+                          '清空',
+                          style: TextStyle(color: c.tint, fontSize: 13),
                         ),
                       ),
                     ),
-                    TextButton.icon(
-                      onPressed: entries.isEmpty
-                          ? null
-                          : widget.controller.clear,
-                      icon: const Icon(Icons.clear_all, size: 16),
-                      label: const Text('清空'),
-                      style: TextButton.styleFrom(
-                        visualDensity: VisualDensity.compact,
-                      ),
-                    ),
-                  ],
+            ),
+            Expanded(
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(10),
+                child: ColoredBox(
+                  color: c.cell,
+                  child: entries.isEmpty
+                      ? Center(
+                          child: Text(
+                            '操作一下，事件会显示在这里',
+                            style: TextStyle(
+                              color: c.secondaryLabel,
+                              fontSize: 15,
+                            ),
+                          ),
+                        )
+                      : ListView.builder(
+                          controller: _scrollController,
+                          padding: EdgeInsets.zero,
+                          itemCount: entries.length,
+                          itemBuilder: (context, i) {
+                            final entry = entries[i];
+                            if (entry.kind == LogKind.mark) {
+                              return _MarkRow(entry: entry);
+                            }
+                            // 分段标题下的第一行不画分隔线。
+                            final divided =
+                                i > 0 && entries[i - 1].kind != LogKind.mark;
+                            return _EventRow(entry: entry, divided: divided);
+                          },
+                        ),
                 ),
               ),
-              Divider(height: 1, color: scheme.outlineVariant),
-              Expanded(
-                child: entries.isEmpty
-                    ? Center(
-                        child: Text(
-                          '暂无事件',
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: scheme.outline,
-                          ),
-                        ),
-                      )
-                    : ListView.builder(
-                        controller: _scrollController,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 8,
-                        ),
-                        itemCount: entries.length,
-                        itemBuilder: (context, i) =>
-                            _LogLine(entry: entries[i]),
-                      ),
-              ),
-            ],
-          );
-        },
-      ),
+            ),
+          ],
+        );
+      },
     );
   }
 }
 
-class _LogLine extends StatelessWidget {
-  const _LogLine({required this.entry});
+/// 分段标题：用户点了什么，右侧是时间。
+class _MarkRow extends StatelessWidget {
+  const _MarkRow({required this.entry});
 
   final LifecycleLogEntry entry;
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final color = _colorOf(entry.event, scheme);
-    final mono = theme.textTheme.bodySmall?.copyWith(
-      fontFamily: 'monospace',
-      height: 1.5,
-    );
-    final dim = mono?.copyWith(color: scheme.onSurfaceVariant, fontSize: 11);
-
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 1),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            entry.formattedTime,
-            style: mono?.copyWith(color: scheme.outline, fontSize: 11),
-          ),
-          const SizedBox(width: 10),
-          Container(
-            margin: const EdgeInsets.only(top: 6),
-            width: 6,
-            height: 6,
-            decoration: BoxDecoration(color: color, shape: BoxShape.circle),
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text.rich(
-              TextSpan(
-                children: [
-                  if (entry.tag != null)
-                    TextSpan(text: '${entry.tag}  ', style: dim),
-                  TextSpan(
-                    text: entry.event,
-                    style: mono?.copyWith(
-                      color: color,
-                      fontWeight: FontWeight.w600,
+    final c = DemoColors.of(context);
+    final style = TextStyle(color: c.secondaryLabel, fontSize: 12);
+    return ColoredBox(
+      color: c.background.withValues(alpha: 0.6),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 6, 16, 6),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text.rich(
+                TextSpan(
+                  children: [
+                    const TextSpan(text: '点了 '),
+                    TextSpan(
+                      text: entry.label,
+                      style: TextStyle(
+                        color: c.label,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
-                  ),
-                  if (entry.detail != null)
-                    TextSpan(text: '  ${entry.detail}', style: dim),
-                ],
+                  ],
+                ),
+                style: style,
               ),
             ),
-          ),
-        ],
+            Text(
+              entry.clock,
+              style: style.copyWith(
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ],
+        ),
       ),
+    );
+  }
+}
+
+/// 一条事件：● start ……… L0。
+class _EventRow extends StatelessWidget {
+  const _EventRow({required this.entry, required this.divided});
+
+  final LifecycleLogEntry entry;
+
+  /// 上方是否画分隔线。
+  final bool divided;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = DemoColors.of(context);
+    final strong = entry.kind == LogKind.shown || entry.kind == LogKind.hidden;
+    final dim = entry.kind == LogKind.setup;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (divided)
+          const Padding(padding: EdgeInsets.only(left: 34), child: Hairline()),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 9, 16, 9),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Container(
+                  width: 8,
+                  height: 8,
+                  decoration: BoxDecoration(
+                    color: _dotColor(entry.kind, c),
+                    shape: BoxShape.circle,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text.rich(
+                  TextSpan(
+                    children: [
+                      TextSpan(
+                        text: entry.label,
+                        style: TextStyle(
+                          color: dim ? c.secondaryLabel : c.label,
+                          fontWeight: strong
+                              ? FontWeight.w600
+                              : FontWeight.w400,
+                        ),
+                      ),
+                      if (entry.detail != null)
+                        TextSpan(
+                          text: '  ${entry.detail}',
+                          style: TextStyle(
+                            color: c.secondaryLabel,
+                            fontSize: 13,
+                          ),
+                        ),
+                    ],
+                  ),
+                  style: const TextStyle(
+                    fontSize: 15,
+                    height: 1.3,
+                    letterSpacing: -0.2,
+                  ),
+                ),
+              ),
+              if (entry.tag != null) ...[
+                const SizedBox(width: 12),
+                Padding(
+                  padding: const EdgeInsets.only(top: 1),
+                  child: Text(
+                    entry.tag!,
+                    style: TextStyle(color: c.secondaryLabel, fontSize: 13),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ],
     );
   }
 }

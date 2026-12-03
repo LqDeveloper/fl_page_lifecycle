@@ -45,15 +45,25 @@ mixin FlPageControllerMixin {
   /// 最近一次通过 [onLifecycleChanged] 收到的事件，初值为
   /// [FlLifecycleState.onPageInit]。
   ///
-  /// 记录的是「最后一个事件」而非「页面当前状态」——App 事件也会覆盖它，
-  /// 此时 [isPageResume] / [isPagePause] 都会变成 `false`。
+  /// 记录的是「最后一个事件」而非「页面当前状态」：转场动画、App 前后台事件都会
+  /// 覆盖它（push 进来的页面，最后一个事件通常是 `onPageEnterAnimationEnd`）。
+  /// 判断页面状态请用 [isPageResume] / [isPagePause]。
   FlLifecycleState get lifecycleState => _lifecycleState;
 
-  /// 最后一个事件是否为 [FlLifecycleState.onPageResume]。
-  bool get isPageResume => _lifecycleState.isPageResume;
+  bool _resumed = false;
+  bool _paused = false;
 
-  /// 最后一个事件是否为 [FlLifecycleState.onPagePause]。
-  bool get isPagePause => _lifecycleState.isPagePause;
+  /// 页面当前是否可交互：收到过 [FlLifecycleState.onPageResume]，且之后没有
+  /// 收到 pause / stop / dispose。
+  ///
+  /// 只由页面可见性事件改变，转场动画与 App 前后台事件不影响它。
+  bool get isPageResume => _resumed;
+
+  /// 页面当前是否处于 pause（失去交互但还没 stop，典型是被弹窗盖住）：收到过
+  /// [FlLifecycleState.onPagePause]，且之后没有收到 resume / stop / dispose。
+  ///
+  /// 只由页面可见性事件改变，转场动画与 App 前后台事件不影响它。
+  bool get isPagePause => _paused;
 
   /// App 当前是否位于前台。直接转发 [FlLifecycleManager]，
   /// 与转发进来的事件无关，任何时机都可读。
@@ -82,6 +92,35 @@ mixin FlPageControllerMixin {
   @mustCallSuper
   void onLifecycleChanged(FlLifecycleState state, {BuildContext? context}) {
     _lifecycleState = state;
+    // 先更新状态再分发：回调里读 isPageResume / isPagePause 应当是新值。
+    switch (state) {
+      case FlLifecycleState.onPageResume:
+        _resumed = true;
+        _paused = false;
+      case FlLifecycleState.onPagePause:
+        _resumed = false;
+        _paused = true;
+      case FlLifecycleState.onPageStop || FlLifecycleState.onPageDispose:
+        _resumed = false;
+        _paused = false;
+      // 其余事件不改变页面状态（onPageStart 之后紧跟 resume）。穷举列出而不用
+      // `default`：新增枚举值时这里会编译失败，逼作者决定它算不算可见性事件。
+      case FlLifecycleState.onPageInit ||
+          FlLifecycleState.onPageContextReady ||
+          FlLifecycleState.onPagePostFrame ||
+          FlLifecycleState.onPageReassemble ||
+          FlLifecycleState.onPageStart ||
+          FlLifecycleState.onPageEnterAnimationStart ||
+          FlLifecycleState.onPageEnterAnimationEnd ||
+          FlLifecycleState.onPageLeaveAnimationStart ||
+          FlLifecycleState.onPageLeaveAnimationEnd ||
+          FlLifecycleState.onAppResume ||
+          FlLifecycleState.onAppInactive ||
+          FlLifecycleState.onAppPause ||
+          FlLifecycleState.onAppForeground ||
+          FlLifecycleState.onAppBackground:
+        break;
+    }
     // Controller 是外部代码：它的回调抛异常不该顺着转发链打回页面侧，把页面自己
     // 后续的生命周期回调一起带走（转发通常写在 `onLifecycleStateChanged` 里，
     // 那正处在页面的调用链中间）。异常照常上报，见 [FlLifecycleGuard]。
@@ -89,62 +128,27 @@ mixin FlPageControllerMixin {
   }
 
   void _dispatch(FlLifecycleState state, BuildContext? context) {
-    switch (state) {
-      case FlLifecycleState.onPageInit:
-        onPageInit();
-        break;
-      case FlLifecycleState.onPageContextReady:
-        onPageContextReady(context);
-        break;
-      case FlLifecycleState.onPagePostFrame:
-        onPagePostFrame();
-        break;
-      case FlLifecycleState.onPageReassemble:
-        onPageReassemble();
-        break;
-      case FlLifecycleState.onPageStart:
-        onPageStart();
-        break;
-      case FlLifecycleState.onPageResume:
-        onPageResume();
-        break;
-      case FlLifecycleState.onPageEnterAnimationStart:
-        onPageEnterAnimationStart();
-        break;
-      case FlLifecycleState.onPageEnterAnimationEnd:
-        onPageEnterAnimationEnd();
-        break;
-      case FlLifecycleState.onPagePause:
-        onPagePause();
-        break;
-      case FlLifecycleState.onPageStop:
-        onPageStop();
-        break;
-      case FlLifecycleState.onPageLeaveAnimationStart:
-        onPageLeaveAnimationStart();
-        break;
-      case FlLifecycleState.onPageLeaveAnimationEnd:
-        onPageLeaveAnimationEnd();
-        break;
-      case FlLifecycleState.onPageDispose:
-        onPageDispose();
-        break;
-      case FlLifecycleState.onAppResume:
-        onAppResume();
-        break;
-      case FlLifecycleState.onAppInactive:
-        onAppInactive();
-        break;
-      case FlLifecycleState.onAppPause:
-        onAppPause();
-        break;
-      case FlLifecycleState.onAppForeground:
-        onAppForeground();
-        break;
-      case FlLifecycleState.onAppBackground:
-        onAppBackground();
-        break;
-    }
+    final VoidCallback callback = switch (state) {
+      FlLifecycleState.onPageInit => onPageInit,
+      FlLifecycleState.onPageContextReady => () => onPageContextReady(context),
+      FlLifecycleState.onPagePostFrame => onPagePostFrame,
+      FlLifecycleState.onPageReassemble => onPageReassemble,
+      FlLifecycleState.onPageStart => onPageStart,
+      FlLifecycleState.onPageResume => onPageResume,
+      FlLifecycleState.onPageEnterAnimationStart => onPageEnterAnimationStart,
+      FlLifecycleState.onPageEnterAnimationEnd => onPageEnterAnimationEnd,
+      FlLifecycleState.onPagePause => onPagePause,
+      FlLifecycleState.onPageStop => onPageStop,
+      FlLifecycleState.onPageLeaveAnimationStart => onPageLeaveAnimationStart,
+      FlLifecycleState.onPageLeaveAnimationEnd => onPageLeaveAnimationEnd,
+      FlLifecycleState.onPageDispose => onPageDispose,
+      FlLifecycleState.onAppResume => onAppResume,
+      FlLifecycleState.onAppInactive => onAppInactive,
+      FlLifecycleState.onAppPause => onAppPause,
+      FlLifecycleState.onAppForeground => onAppForeground,
+      FlLifecycleState.onAppBackground => onAppBackground,
+    };
+    callback();
   }
 
   // ── 页面生命周期回调模板（子类覆写） ───────────────────────────────
@@ -158,7 +162,8 @@ mixin FlPageControllerMixin {
   /// 且成功拿到 `ModalRoute`）。这是唯一带参数的回调。
   ///
   /// **可能永不触发**：页面不处于任何路由中时（`ModalRoute.of` 为 null），
-  /// 本回调、start / resume / pause / stop 与两个转场动画回调全部失效。
+  /// 本回调与转场动画回调都不会触发。首帧的 start / resume 与移出树时的
+  /// pause / stop 不受影响，照常发出。
   @protected
   void onPageContextReady(BuildContext? context) {}
 
@@ -182,16 +187,24 @@ mixin FlPageControllerMixin {
   @protected
   void onPageResume() {}
 
-  /// 入场转场动画开始播放。
+  /// 入场转场动画开始（`AnimationStatus.forward`）。
   ///
-  /// **首次进入页面时通常不会触发**：动画监听器在 `onPageContextReady` 时才
-  /// 绑定，此时入场动画早已开始；需要「页面开始进场」请用 [onPageContextReady]。
-  /// 实际能收到的主要是动画折返（iOS 侧滑返回中途放弃）。
+  /// **首次 push 入场时不保证触发**（dialog、bottom sheet、没有 `HeroController`
+  /// 的嵌套 Navigator 里收不到），不要依赖它做首屏逻辑；需要「页面开始进场」请用
+  /// [onPageContextReady]。与可见性状态机无关，没有幂等保证。
+  ///
+  /// iOS 侧滑返回**开始拖动**时也会收到本回调（不是 leaveStart）：此刻的意思是
+  /// 「用户开始往外拖」，不是页面在入场。
+  ///
+  /// 触发条件与时序详见 `FlLifecycleState.onPageEnterAnimationStart`。
   @protected
   void onPageEnterAnimationStart() {}
 
-  /// 入场转场动画播放完毕。适合把重量级操作推迟到转场结束避免掉帧。
-  /// iOS 侧滑返回中途放弃时会重复发出。
+  /// 入场转场动画结束（`AnimationStatus.completed`），适合把重量级操作推迟到这里。
+  ///
+  /// **可能触发两次**（iOS 侧滑返回拖到一半放弃），放在这里的请求、埋点须自行幂等。
+  ///
+  /// 详见 `FlLifecycleState.onPageEnterAnimationEnd`。
   @protected
   void onPageEnterAnimationEnd() {}
 
@@ -203,16 +216,20 @@ mixin FlPageControllerMixin {
   @protected
   void onPageStop() {}
 
-  /// 退场转场动画开始播放：自身被 pop，或 iOS 侧滑返回手势开始拖动。
+  /// 退场转场动画开始（`AnimationStatus.reverse`）。
   ///
-  /// **不代表页面一定会退出**：侧滑中途放弃时也会触发，随后是
-  /// [onPageEnterAnimationStart] → [onPageEnterAnimationEnd]，而**不是**
-  /// [onPageLeaveAnimationEnd]。不可逆操作请放在 [onPageLeaveAnimationEnd]
-  /// 或 [onPageDispose]。与 [onPageStop] 相互独立，先后顺序不作保证。
+  /// iOS 侧滑返回在松手、确定返回时才发出（开始拖动时收到的是 enterStart），不可逆操作仍建议放在
+  /// [onPageLeaveAnimationEnd] 或 [onPageDispose]。与 [onPageStop] 相互独立，先后顺序
+  /// 不作保证。
+  ///
+  /// 详见 `FlLifecycleState.onPageLeaveAnimationStart`。
   @protected
   void onPageLeaveAnimationStart() {}
 
-  /// 退场转场动画播放完毕，位于 [onPageStop] 之后、[onPageDispose] 之前。
+  /// 退场转场动画结束（`AnimationStatus.dismissed`），页面确实退出了，适合放
+  /// 不可逆操作。
+  ///
+  /// 详见 `FlLifecycleState.onPageLeaveAnimationEnd`。
   @protected
   void onPageLeaveAnimationEnd() {}
 
@@ -224,15 +241,24 @@ mixin FlPageControllerMixin {
 
   // ── App 生命周期回调模板（子类覆写） ───────────────────────────────
 
-  /// App 从后台返回前台（对应 [AppLifecycleState.resumed]）
+  /// App 进入 `AppLifecycleState.resumed`——**原始状态，不做过滤**：下拉通知栏后
+  /// 收起、来电挂断这类没有真正离开 App 的中断也会触发。只要「真的从后台回来」
+  /// 请用 [onAppForeground]。
+  ///
+  /// 详见 `FlLifecycleState.onAppResume`。
   @protected
   void onAppResume() {}
 
-  /// App 即将进入非活跃状态（对应 [AppLifecycleState.inactive]）
+  /// App 进入 `AppLifecycleState.inactive`（可见但不可响应输入的临时中断），
+  /// 收到时还判断不了接下来是回前台还是进后台。
+  ///
+  /// 详见 `FlLifecycleState.onAppInactive`。
   @protected
   void onAppInactive() {}
 
-  /// App 进入后台（对应 [AppLifecycleState.paused]）
+  /// App 进入 `AppLifecycleState.paused`（已不可见）。
+  ///
+  /// 详见 `FlLifecycleState.onAppPause`。
   @protected
   void onAppPause() {}
 
@@ -247,6 +273,6 @@ mixin FlPageControllerMixin {
   /// 所在 `PageView` 的页码变化，参数为 (旧页码, 新页码)。
   ///
   /// **不经 [onLifecycleChanged] 分发**——页码变化不属于 [FlLifecycleState]，
-  /// 需由页面侧在 `onPageViewChanged` 中直接调用本方法转发。
-  void onPageViewChanged(int from, int to) {}
+  /// 需由页面侧在 `onPageIndexChanged` 中直接调用本方法转发。
+  void onPageIndexChanged(int from, int to) {}
 }

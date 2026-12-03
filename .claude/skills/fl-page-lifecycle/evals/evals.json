@@ -12,7 +12,7 @@
       "id": 1,
       "name": "tabbar-lazy-load-and-tracking",
       "prompt": "首页是个 TabBarView，三个 tab：推荐、关注、我的。现在三个 tab 的接口在进首页的瞬间全都请求了，想改成划到哪个 tab 才请求那个 tab 的数据，之后再划回来不要重复请求。另外产品要每个 tab 的曝光次数和停留时长埋点。项目里用的是 fl_page_lifecycle。给我 HomePage 和其中一个 tab（RecommendTab）的完整代码。",
-      "expected_output": "HomePage 用 FlPageViewScope.wrapChildren 包裹 TabBarView 的 children 并传 TabController；RecommendTab 混入 FlPageLifecycleMixin 且 observePageView => true（两步都做到），onPageStart 里用 _loaded 标志只首次加载，埋点用 onPageStart/onPageStop 配对算停留时长（而不是 resume/pause），TabController 正确 dispose。",
+      "expected_output": "HomePage 用 FlPageIndexScope.wrapChildren 包裹 TabBarView 的 children 并传 TabController；RecommendTab 混入 FlPageLifecycleMixin 且 observePageIndex => true（两步都做到），onPageStart 里用 _loaded 标志只首次加载，埋点用 onPageStart/onPageStop 配对算停留时长（而不是 resume/pause），TabController 正确 dispose。",
       "files": []
     },
     {
@@ -20,6 +20,62 @@
       "name": "fix-broken-routeaware-gorouter",
       "prompt": "我这个页面的可见性判断一直有 bug，帮我看看怎么改。项目路由用的 go_router，有个 ShellRoute 包了底部导航。页面代码大概是这样：\n\nclass _OrderListPageState extends State<OrderListPage> with RouteAware {\n  Timer? _timer;\n\n  @override\n  void didChangeDependencies() {\n    super.didChangeDependencies();\n    routeObserver.subscribe(this, ModalRoute.of(context)!);\n  }\n\n  @override\n  void didPopNext() {\n    if (ModalRoute.of(context)!.isCurrent) _startPolling();\n  }\n\n  @override\n  void didPushNext() => _timer?.cancel();\n\n  void _startPolling() {\n    _timer = Timer.periodic(const Duration(seconds: 10), (_) => _fetch());\n  }\n}\n\n现在的毛病：1) 弹个筛选 bottomSheet 出来轮询就停了，其实用户还在这个页面上；2) 下单成功后我调 pushAndRemoveUntil 回订单列表，有时候会起两个定时器；3) App 切后台定时器还在跑。我想换成 fl_page_lifecycle，怎么改？",
       "expected_output": "改成 FlPageLifecycleMixin：onPageResume 起轮询、onPagePause 停轮询（bottomSheet 只发 pause 所以问题 1 自然消失）；解释 pushAndRemoveUntil 的重复定时器是因为朴素 RouteAware 会给仍被覆盖的路由发 didPop，而 FlRouteObserver 用 previousRoute.isCurrent 抑制了误发，且事件幂等；开 observeAppLifecycle => true 加 onAppBackground/onAppForeground 处理问题 3；关键点是必须在 go_router 的根 observers 和 ShellRoute 的 observers 上都注册 FlRouteObserver.instance；不再使用 isCurrent 判可见性。",
+      "files": []
+    },
+    {
+      "id": 3,
+      "name": "tracker-page-vs-popup-filter",
+      "prompt": "项目用的 fl_page_lifecycle。我要做两路埋点：一路只记普通页面的浏览（从哪个页面到哪个页面），dialog 和 bottom sheet 不能算进去；另一路只记弹层的弹出和关闭，带上弹层名字。页面很多，不想每个页面都改。在 main 里写好这两个订阅。",
+      "expected_output": "不改各个页面，只在 App 启动处订阅 FlPageTracker：普通页面用 FlPageTracker.instance.on<FlPageRouteChangeEvent>()，读 e.to（为 null 时不上报）与 e.from 的 name；弹层用 on<FlPopupRouteChangeEvent>()，按 e.action 区分 push（弹出）与 pop / remove（关闭），名字取 e.route.name，并提示用 showDialog / showModalBottomSheet 的 routeSettings 给弹层起名。前提是 MaterialApp 注册了 FlRouteObserver()。订阅自己持有并说明流从不关闭。不手写 RouteAware，不在页面上混 mixin，不用 route.isPopup 在同一个订阅里手动分流（可以提但不是主方案），不写 const FlRouteChangeEvent。",
+      "files": []
+    },
+    {
+      "id": 4,
+      "name": "tracker-stay-duration-and-switch",
+      "prompt": "项目用的 fl_page_lifecycle。产品要统计每个页面、每个弹窗（dialog 和 bottom sheet）、首页每个 tab 各被看了多久，统一报给埋点 SDK，页面很多不想一个个改。另外用户在隐私设置里关掉「使用情况统计」后，这些停留数据就不能再采集了，重新打开后再恢复。在 main 里把这套写好，再给我一个开关用的函数。",
+      "expected_output": "不改各个页面、不在页面里自己记进入时间：在 App 启动处订阅 FlPageTracker.instance.on<FlPageStayEvent>()，上报 event.toMap() 或 event.page.name / event.duration / event.reason；需要区分时按 FlPageRouteStayEvent / FlPopupRouteStayEvent / FlPageIndexStayEvent 三个子类型匹配并写全。说明事件在停留结束时才发，reason 有 closed / hidden / background，同一页面会有多条。前提：MaterialApp 注册 FlRouteObserver()，首页 tab 用 FlPageIndexScope.wrapChildren（可带 names）包好，不需要开 observePageIndex；弹层用 routeSettings 起名。开关用 FlPageTracker.instance.stayEventsEnabled = enabled（要连切换事件一起关再加 changeEventsEnabled），不是靠取消订阅；说明关掉时进行中的那次直接丢弃、重新打开从那一刻重新计时。订阅自己持有。不去听 events 等停留事件，不手写 Stopwatch / DateTime 计时，不自己处理后台时间，不手写 RouteAware，不编造 onPageStay、FlStayEvent、enableTracking 这类名字。",
+      "files": []
+    },
+    {
+      "id": 5,
+      "name": "tracker-route-result",
+      "prompt": "项目用的 fl_page_lifecycle。App 里有几十个确认框（showDialog），关闭时会 Navigator.pop(context, true/false)。产品想统一统计每个确认框用户点了确定还是取消，还有底部选择面板选了哪一项。不想一个个去改这些弹窗的代码，在 main 里统一做。另外有个页面 A push 了选择页 B，A 要拿到 B 选中的值刷新界面，这个怎么写？",
+      "expected_output": "统一统计：在 App 启动处订阅 FlPageTracker.instance.on<FlPopupRouteChangeEvent>()，只处理 e.action == FlRouteAction.pop（可顺带说明 remove），读 e.result 拿 pop 带回的值、e.route.name / e.route.kind 区分是哪个弹层（dialog / bottomSheet），并提示用 routeSettings: RouteSettings(name: ...) 给弹层起名，没起名时 name 为 null 可用 routeNameResolver 兜底。说明 result 不进 toMap()，上报时自己把能 JSON 编码的值取出来；push 事件的 result 为 null。前提是 MaterialApp 注册 FlRouteObserver()；订阅自己持有。页面 A 拿 B 的返回值：直接 final v = await Navigator.of(context).push(...)（或 pushNamed），回来后判断 mounted 再刷新，不要去全局流里按名字匹配 B 的 pop 事件。不编造 popResult、returnValue 之类的字段名，不从 toMap()['result'] 取值，不手写 RouteAware。",
+      "files": []
+    },
+    {
+      "id": 6,
+      "name": "tab-name-default-in-tracker",
+      "prompt": "项目用 fl_page_lifecycle 0.0.6 做页面埋点。首页是 TabBarView，五个 tab，我给每个子页都包了 FlPageIndexScope(pageIndex: i, controller: _tabController, pageName: 'xxx', child: ...)，名字都写了。TabController 设了 animationDuration: Duration.zero，点 tab 直接切。现在 FlPageTracker 上报的换页事件里经常出现 TabBarView_4、TabBarView_3 这种名字，可我明明起名了。为什么？怎么改？",
+      "expected_output": "指出原因：手写 FlPageIndexScope(pageName:) 的名字只在那一页挂载后才登记；animationDuration 为零（以及 jumpToPage）时 TabBarView 直接跳页，换页在目标页构建之前就提交了，事件的 to 查不到名字，退回默认名 容器类型_页码。改法：把手写的五个 Scope 换成 FlPageIndexScope.wrapChildren(controller: _tabController, names: [...], children: [...])（需要稳定标识时再加 paths: [...]）（PageView.builder 用 wrapItemBuilder(nameBuilder:)），它们会把整层名字一起登记，没构建的页也查得到；names 与 children 等长。可提到用 event.to.isDefaultName 在上报前发现漏起名。不建议为此去掉 Duration.zero 或改成 animateTo 来绕过，不要求开 observePageIndex 来解决命名，不编造 registerNames、pageNames 之类的 API，不手写 RouteAware。",
+      "files": []
+    },
+    {
+      "id": 7,
+      "name": "route-event-with-current-tab",
+      "prompt": "项目用 fl_page_lifecycle 0.0.6 做埋点，首页路由是 /home，里面是 TabBarView，五个 tab。产品要求：tab 之间切换、从首页任何一个 tab 跳到别的页面或弹出 dialog / bottom sheet 时，上报的来源页要精确到 tab，格式是 /home/trade 这种；从详情页返回首页时，回到的页面也要带 tab。tab 的显示名是中文（推荐、关注、交易…），不想拿中文当标识。现在我在 main 里订阅了 FlPageTracker 的路由事件，上报的是 e.from?.name，结果永远是 /home。怎么改？",
+      "expected_output": "给 tab 加 path：FlPageIndexScope.wrapChildren(controller:, paths: ['/feed', …, '/trade'], names: ['推荐', …, '交易'], children:)，path 是标识、names 只是别名，两者都可选。上报改读 path：e.from?.path / e.to?.path 已经是拼好的字符串（路由 path 拼子页 path，/home/trade），不需要自己 join；e.from.name 恒为路由名 /home。tab 切换订阅 FlPageIndexChangeEvent，from.path / to.path 是 /home/feed → /home/trade；路由事件里，点 /trade tab 里面的按钮 push / 弹 dialog / 弹 bottom sheet 时 from.path 是 /home/trade，点首页自己（tab 外面）的按钮时是 /home，返回时 to.path 与离开时一致；可以统一订阅 on<FlPageEvent>() 读 e.from?.path / e.to?.path。提醒：path 和名字都没给的子页不进路由事件的 path；刚 push 进来的路由只有自己的 path；停留事件里的路由不补 tab，tab 级停留用 FlPageIndexStayEvent。不需要自己监听 TabController 记录当前 tab 再拼字符串，不需要开 observePageIndex，不把 /home 写进子页的 path，不编造 currentTab、tabName、fullPath、pageNamePath 之类的字段，不手写 RouteAware。",
+      "files": []
+    },
+    {
+      "id": 8,
+      "name": "route-path-null-and-query",
+      "prompt": "我们用 fl_page_lifecycle 0.0.6 的 FlPageTracker 统一上报 e.from?.path / e.to?.path。发现两个怪现象：1）商品详情页是 Navigator.of(context).push(MaterialPageRoute(builder: (_) => GoodsDetailPage())) 打开的，详情页里有个 TabBarView 也用 wrapChildren(paths: ['/info', '/comment']) 给了 path，可从详情页跳出去时 from.path 是 null；2）深链打开的页面路由名是 /reset?token=xxx，上报的 path 里没有 ?token=xxx 了。这是 bug 吗？怎么让详情页上报成 /goods/detail/info 这样？",
+      "expected_output": "两个都是设计如此。1）路由没有名字时，路由事件里它的 path 一律为 null：不借用外层的 path，也不补里面的子页（否则只剩裸的 /info，和真正叫 /info 的路由撞名）。给路由起名即可：MaterialPageRoute(settings: const RouteSettings(name: '/goods/detail'), builder: ...)，之后从 /info 子页跳出去 from.path 是 /goods/detail/info，返回时 to.path 同样；或用 FlPageTracker.instance.routeNameResolver 统一给无名路由起名。顺带说明：这类无名路由里子页自己的 path（换页事件、pagePath）不带路由段，就是 /info。2）path 是页面标识，拼接时路由段会去掉 query / fragment，原样的路由名仍在 e.from?.name / e.to?.name 里；这也避免 token 跟着 path 上报，但路径里的用户标识（如 /user/123）仍要业务自己脱敏。不建议自己拼字符串或改用 name 当标识，不编造 fullPath、routePath 之类的字段，不手写 RouteAware。",
+      "files": []
+    },
+    {
+      "id": 9,
+      "name": "ios-swipe-back-animation-callbacks",
+      "prompt": "项目用 fl_page_lifecycle 0.0.6，详情页混了 FlPageLifecycleMixin。我在 onPageEnterAnimationStart 里拉详情数据、在 onPageLeaveAnimationStart 里报「离开详情页」埋点。测试反馈：iOS 上从左边缘侧滑返回，拖一半又松手，详情接口又请求了一次，埋点却没报；真划回去了埋点才报。怎么回事，该怎么改？",
+      "expected_output": "说明 iOS 侧滑的实际回调顺序：开始拖动时收到的是 onPageEnterAnimationStart（手势直接改动画值、方向沿用入场时的 forward），不是 onPageLeaveAnimationStart，所以放在那里的请求会再跑一次；拖一半放弃随后是 onPageEnterAnimationEnd；松手确定返回时才发 onPageLeaveAnimationStart → onPageLeaveAnimationEnd。改法：拉数据放 onPageInit / onPageContextReady（或 onPageEnterAnimationEnd 且自己做幂等），离开埋点放 onPageLeaveAnimationEnd 或 onPageDispose；停留类统计用 onPageStart / onPageStop 或 FlPageTracker 的停留事件。不建议用动画回调去猜「用户开始往外拖」，不手写 RouteAware、不监听 ModalRoute.animation 自己判断，不编造 onSwipeBackStart 之类的回调。",
+      "files": []
+    },
+    {
+      "id": 10,
+      "name": "source-page-after-swipe-and-switch",
+      "prompt": "项目用 fl_page_lifecycle 0.0.6 的 FlPageTracker 上报 e.from?.path。首页 /home 是 TabBarView，wrapChildren(paths: ['/feed', '/follow'])。进 tab 后会自动弹一个活动页（定时器 push）。用户在 feed 上横滑到 follow，活动页弹出来时 from.path 是 /home，不是 /home/follow，是不是 bug？另外我们按隐私授权开关 FlPageTracker.instance.changeEventsEnabled，关着期间用户从 follow 进了详情页，授权后返回，to.path 会是什么？",
+      "expected_output": "第一问是设计如此：路由事件只补「发起这次导航的子页」，按最近一次按下落在哪、且那一页在导航那一刻仍在显示来判断。横滑的那一下按在 feed 里，滑完 feed 已经不在显示，于是不算，没有点击的导航只用路由自己的 path /home；如果用户在 follow 里点过一下再弹，就是 /home/follow。想让定时弹出的页面归到当前 tab，应在 tab 自己的生命周期里（如子页的 onPageStart，或 FlPageIndexChangeEvent）记录当前 tab 并作为业务参数上报，而不是改 path。第二问：开关关着时事件不发，但「从哪个子页离开」照样记，授权打开后返回，to.path 是 /home/follow。不编造 currentTab、sourcePath 之类的字段，不手写 RouteAware 或 PointerRouter 监听。",
       "files": []
     }
   ]

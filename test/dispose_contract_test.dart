@@ -74,6 +74,42 @@ void main() {
     });
   });
 
+  group('dispose 时补发的 stop 里，路由信息仍然可读', () {
+    testWidgets('FlPageRouteMixin 与 FlPageLifecycleMixin 行为一致', (tester) async {
+      final seen = <String>[];
+      final show = ValueNotifier<bool>(true);
+      addTearDown(show.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorObservers: <NavigatorObserver>[FlRouteObserver.instance],
+          home: ValueListenableBuilder<bool>(
+            valueListenable: show,
+            builder: (_, visible, _) => visible
+                ? Column(
+                    children: <Widget>[
+                      _RouteNameOnStop.route(seen),
+                      _RouteNameOnStop.page(seen),
+                    ],
+                  )
+                : const SizedBox.shrink(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 路由没变，Widget 自己被移出树：pause / stop 由 dispose 补发。
+      show.value = false;
+      await tester.pumpAndSettle();
+
+      expect(seen, <String>[
+        'onRoutePause:/',
+        'onRouteStop:/',
+        'onPagePause:/',
+        'onPageStop:/',
+      ]);
+    });
+  });
+
   group('一个回调抛异常，不能带走调用链上后续的回调', () {
     testWidgets('FlPageLifecycleMixin：onPageStart 抛异常，onPageResume 仍然发出', (
       tester,
@@ -336,6 +372,45 @@ class _ThrowOnRouteStopPageState extends State<_ThrowOnRouteStopPage>
 
   @override
   void onRouteStop() => throw StateError('宿主在 onRouteStop 中抛了异常');
+
+  @override
+  Widget build(BuildContext context) => const SizedBox.shrink();
+}
+
+/// 在 dispose 补发的 pause / stop 里记下当时读到的 `routeName`。
+class _RouteNameOnStop extends StatefulWidget {
+  const _RouteNameOnStop.route(this.seen) : useRouteMixin = true;
+  const _RouteNameOnStop.page(this.seen) : useRouteMixin = false;
+
+  final List<String> seen;
+  final bool useRouteMixin;
+
+  @override
+  State<_RouteNameOnStop> createState() =>
+      // 两个 State 类型不同，这里按开关各建一个。
+      // ignore: no_logic_in_create_state
+      useRouteMixin ? _RouteNameViaRouteMixin() : _RouteNameViaPageMixin();
+}
+
+class _RouteNameViaRouteMixin extends State<_RouteNameOnStop>
+    with FlPageRouteMixin<_RouteNameOnStop> {
+  @override
+  void onRoutePause() => widget.seen.add('onRoutePause:$routeName');
+
+  @override
+  void onRouteStop() => widget.seen.add('onRouteStop:$routeName');
+
+  @override
+  Widget build(BuildContext context) => const SizedBox.shrink();
+}
+
+class _RouteNameViaPageMixin extends State<_RouteNameOnStop>
+    with FlPageLifecycleMixin<_RouteNameOnStop> {
+  @override
+  void onPagePause() => widget.seen.add('onPagePause:$routeName');
+
+  @override
+  void onPageStop() => widget.seen.add('onPageStop:$routeName');
 
   @override
   Widget build(BuildContext context) => const SizedBox.shrink();

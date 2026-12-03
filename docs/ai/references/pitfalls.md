@@ -1,296 +1,54 @@
-# 避坑详解
-
-每条都给出**症状 → 原因 → 怎么做**。按踩到的概率从高到低排。
-
-最后一节是**几个最容易想反的语义**，以及 `example/` 里可以直接对照的写法。
-
----
-
-## 1. 漏注册 `FlRouteObserver`
-
-**症状**：`onPageStart` / `onPageResume` / `onPagePause` / `onPageStop` 一个都不来，但转场动画那四个回调正常。
-
-**原因**：这四个可见性事件由 `FlRouteObserver` 翻译路由变化而来；不注册就没有源。**不会抛异常**。转场动画回调直接监听 `ModalRoute.animation`，不受注册影响——所以「动画有、可见性没有」是漏注册的确诊症状。
-
-**怎么做**：
-
-```dart
-MaterialApp(navigatorObservers: [FlRouteObserver.instance], ...)
-```
-
-**嵌套 `Navigator` 各自注册一次**，复用同一个 `instance`。go_router 的 `ShellRoute`、auto_route 的嵌套 router、手写的 tab 内独立栈，都是常漏的地方。具体写法见 `recipes.md` 第 9 节。
-
-debug 下会 `debugPrint` 一条提示，但**每进程只打一遍**——多处漏注册只会看到一次，别以为只有一处。
-
----
-
-## 2. 用 `isCurrent` 判断可见性
-
-**症状**：dialog / bottomSheet / popupMenu 弹出时，页面被当成「已离开」，资源被释放；或者反过来，明明还在页面上却停掉了刷新。
-
-**原因**：`ModalRoute.isCurrent` 在任何路由压上来时都变 `false`，包括 `PopupRoute`。而 `PopupRoute` 压上来时页面是**完全可见**的，库只发 `pause` 不发 `stop`。
-
-**怎么做**：
-
-| 想知道 | 读 |
-|---|---|
-| 页面可见吗 | `isPageAppeared` |
-| 页面可交互吗 | `isPageResumed` |
-| 真的想知道是不是栈顶 | `isCurrent`（这是它唯一的正当用途） |
-
----
-
-## 3. 叠加库里的多个入口 mixin
-
-**症状**：事件收到两遍；或者更怪——某个状态机完全不跑，回调时序错乱；或者编译时成员冲突。
-
-**原因**：`FlPageRouteMixin`、`FlAnimationLifecycleMixin`、`FlAppLifecycleMixin` 和 `FlPageLifecycleMixin` 订阅同一批源，而且成员名会撞：
-
-- 都声明 `routePageStart` / `routePageResume` / `routePagePause` / `routePageStop`（`FlPageLifecycleMixin` 的那几个是 `@nonVirtual`）
-- 都声明 `isCurrent` / `routeName` / `arguments` / `onPageContextReady`
-- `FlAppLifecycleMixin` 和 `FlPageLifecycleMixin` 都声明 `isForeground` / `appLifecycleChanged`，但前者的 `appLifecycleChanged` 是空实现且**不是** `@mustCallSuper`，后者的方法体才是真正分发三个原始 App 事件的地方
-
-结果是：最后混入的那个 mixin 的实现被调两次（各自的 delegate 都单独订阅了 `FlRouteObserver`），另一个状态机根本不跑。
-
-**怎么做**：**选一个入口**。需要的能力 `FlPageLifecycleMixin` 全都有（App 事件开 `observeAppLifecycle`，转场动画四个回调本来就在）。
-
-**唯一正确的叠加形式**是叠自己写的 mixin：
-
-```dart
-mixin MyMixin<T extends StatefulWidget> on State<T>, FlPageLifecycleMixin<T> { }
-
-class _S extends State<P> with FlPageLifecycleMixin, MyMixin { }
-```
-
-`FlStateEventBusMixin` 是例外——它和生命周期无关，可以放心一起混入。
-
----
-
-## 4. PageView / TabBarView 子页只做了一半
-
-**症状 A**：子页在首帧全部 `start`，懒加载没生效。
-**原因**：包了 `FlPageViewScope` 但子页没写 `observePageView => true`，可见性还是按路由算的。
-
-**症状 B**：子页可见性永远不变，划来划去没反应。
-**原因**：子页开了 `observePageView` 但外面没包 `FlPageViewScope`，拿不到页码。
-
-**怎么做**：两步都做，见 `recipes.md` 第 4 节。
-
-其他会踩的：
-
-- `controller` 只接受 `PageController` 或 `TabController`，别的类型 debug assert。
-- 构造函数**不是 `const`**（带 assert），`const FlPageViewScope(...)` 编译不过。
-- 一个 `PageController` 给多个 `PageView` 共用 → `indexOf` 返回 `null`，页码解析不出来。
-- 子页的 `start` 在**帧末**到达（内部帧末队列保证同一帧内所有 hide 先于所有 show），不是同步。要量尺寸用 `onPagePostFrame`。
-- 嵌套作用域下，子页可见要求**每一层祖先也都在自己宿主的当前页**。外层划走，内层当前 tab 也 stop。
-
----
-
-## 5. 开关不是常量
-
-**症状**：debug 下 assert 挂掉；release 下可见性状态机停在对不齐的中间态（比如永远收不到 `stop`）。
-
-**原因**：`observePageView` 在 `initState` / `didChangeDependencies` 读取，`observeAppLifecycle` 只在 `initState` 读一次。中途改变值状态机就对不齐了。
-
-**错**：
-
-```dart
-@override
-bool get observeAppLifecycle => widget.needApp;   // widget 更新后值会变
-@override
-bool get observePageView => _isInTab;             // 跟着 state 变
-```
-
-**对**：
-
-```dart
-@override
-bool get observeAppLifecycle => true;             // 字面常量
-```
-
-真需要按条件走不同行为，就在回调内部判断，而不是改开关。
-
----
-
-## 6. 重写时漏了 `super`
-
-**症状**：重写 `onLifecycleStateChanged` 后 `FlPageLifecycleView` 的回调不来、自己叠的埋点 mixin 不生效；或者重写 `appLifecycleChanged` 后 `onAppResume` / `onAppInactive` / `onAppPause` 静默失效。
-
-**原因**：这两个是 `@mustCallSuper` 的分发器。`appLifecycleChanged` 特别容易被忽略——它的方法体就是发那三个原始 App 事件的地方。
-
-**怎么做**：
-
-```dart
-@override
-void onLifecycleStateChanged(FlLifecycleState state) {
-  super.onLifecycleStateChanged(state);   // 先调
-  // 自己的逻辑
-}
-
-@override
-void appLifecycleChanged(AppLifecycleState state) {
-  super.appLifecycleChanged(state);       // 漏了它，三个 onApp* 就没了
-}
-```
-
-大多数情况**根本不需要重写这两个**——重写具体的模板回调（`onPageResume` 等）就够，它们不需要 `super`。
-
----
-
-## 7. `observeEvent` 调在了错误的地方
-
-**症状**：订阅数随页面重建线性增长（内存和 CPU 都在涨）；或者第二次订阅静默不生效 + debug assert。
-
-**原因**：`FlStateEventBusMixin` 用 `(类型, 回调)` 组合去重，重复的**本次订阅被忽略**。但只有**方法引用**能被去重，现场写的闭包字面量每次都是新对象，去不掉。
-
-**错**：
-
-```dart
-@override
-Widget build(BuildContext context) {
-  observeEvent<CartChanged>((e) => setState(...));   // 每次 build 都新增一条
-  return ...;
-}
-```
-
-**对**：
-
-```dart
-@override
-void initState() {
-  super.initState();
-  observeEvent<CartChanged>(_onCartChanged);   // 一次，方法引用
-}
-```
-
----
-
-## 8. 调了全局的销毁方法
-
-**症状**：某个页面 pop 之后，**所有其他页面**的事件总线订阅或 App 事件全部静默失活。
-
-**原因**：这两个方法是**进程级**的：
-
-- `FlGlobalEventBus.destroy()` 关掉整条广播流，所有活着的订阅都收到 `done` 然后死掉。之后下次使用会惰性重建总线，但**旧订阅不会迁移**。
-- `FlLifecycleManager.cancel()` 移除 `WidgetsBinding` 观察者，所有页面都收不到 App 事件了。
-
-**怎么做**：页面级清理什么都不用做——`FlStateEventBusMixin.dispose` 已经取消了自己的订阅。这两个方法只用于**测试的 `tearDown`** 或 **App 真的要退出时**。绝不要出现在 `State.dispose()` 或 pop 回调里。
-
-自己订 `FlLifecycleManager.instance.stream` 的话，自己 `cancel()` 那个 `StreamSubscription`，不要调 manager 的 `cancel()`。
-
----
-
-## 9. `FlPageControllerMixin` 一个回调都不触发
-
-**原因**：它**不订阅任何东西**。就是入口 + 模板回调，事件必须由页面转发。
-
-**怎么做**：见 `recipes.md` 第 7 节。要转发两处：
-
-```dart
-onLifecycleStateChanged  →  _controller.onLifecycleChanged(state, context: context)
-onPageContextReady       →  _controller.setupRouteInfo(routeName, arguments)
-```
-
-**签名陷阱**：controller 上的 `onPageContextReady` 参数是 `BuildContext? context`，**和页面 mixin 上的 `(String? routeName, Object? arguments)` 不同**。写成后者会编译不过（或者更糟，如果你只是新增了一个同名不同参的方法，它永远不会被调用）。
-
-`onPageViewChanged(int from, int to)` 存在但 `onLifecycleChanged` **不分发它**，页面要显式调。
-
-时序与幂等**完全由转发方决定**。绕过 `FlPageLifecycleMixin` 自己驱动的话，「start 后必有 resume」之类的保证不再成立。
-
----
-
-## 10. 以为异常能被 `try/catch` 抓到
-
-**原因**：库把每次回调分发都包在 `FlLifecycleGuard.run` 里，异常走 `FlutterError.reportError`（library `'fl_page_lifecycle'`），**不传播给调用方**。
-
-好的一面：你的回调抛异常不会阻断另一个回调、后续事件、或者其他页面的事件（`FlRouteObserver` 里每个订阅者也各自包了守卫）。而且 `dispose` 时即使 `onPageStop` 抛异常，路由订阅**仍然会被解绑**，不会泄漏。
-
-要留意的：这些异常只在控制台或 `FlutterError.onError` 里能看到。所以埋点上报、网络请求这类可能失败的操作，回调里自己再包一层 `try/catch` 更稳妥。
-
----
-
-## 11. 转场动画回调的语义没对上
-
-- **`onPageEnterAnimationStart` 首次进入通常不发**：动画监听器在 `onPageContextReady` 时才绑上，那时入场动画已经开始了。想表达「页面正在出现」用 `onPageContextReady`。首次进入你能收到的是**动画反转**——iOS 侧滑放弃。
-- **`onPageEnterAnimationEnd` 一个生命周期里可能触发两次**：正常入场一次，iOS 侧滑放弃后回弹又一次。计数逻辑要幂等。
-- **`onPageLeaveAnimationStart` 不代表页面会离开**：iOS 侧滑放弃时它后面跟的是 `onPageEnterAnimationStart` → `onPageEnterAnimationEnd`，永远不会有 `onPageLeaveAnimationEnd`，也不会有 pause / stop。它也可能反复触发。
-- **不可逆的收尾**（提交表单、上报、清缓存）放 `onPageLeaveAnimationEnd` 或 `onPageDispose`，别放 `onPageLeaveAnimationStart`。
-- **首页（`home`）没有转场**，两个入场动画事件都不发。
-
----
-
-## 12. 在 `onPageDispose` 里读路由信息
-
-**症状**：`routeName` 是 `null`。
-
-**原因**：`dispose` 的执行顺序是：补发 pause/stop → **路由委托 detach** → 发 `onPageDispose`。到 `onPageDispose` 时路由已经解绑了。
-
-**怎么做**：路由信息在 `onPageStop` 里读（那时还在），或者在 `onPageContextReady` 时存到字段里。
-
----
-
-## 13. 事件总线不区分可见性
-
-**症状**：处于 stop 状态的后台页面也在响应事件、也在 `setState`。
-
-**原因**：设计如此——全局广播。
-
-**怎么做**：需要的话自己卡：
-
-```dart
-void _onEvent(SomeEvent e) {
-  if (!isPageAppeared) return;
-  ...
-}
-```
-
-（这需要同时混入 `FlPageLifecycleMixin` 才有 `isPageAppeared`。）
-
----
-
-## 14. 选型选错了库
-
-这个库回答**导航层面**的问题：「用户此刻在不在这个页面上」。它**不检测**：
-
-- widget 滚出 `ListView` 视口 → 用 `visibility_detector`
-- 同一路由内被不透明 widget 盖住 → 两个库都不检测
-- 想知道「卡片露出了百分之多少」→ 用 `visibility_detector`
-
-信息流里自动播视频这类场景**两个一起用**：这个库确认 Feed 页面本身是 resumed 的（否则会在用户已经跳走的页面上继续播），`visibility_detector` 确认哪张卡在屏上。两者观测的东西不同，不冲突。
-
-反过来，纯 App 前后台且不需要过滤瞬时打断的话，Flutter 自带的 `WidgetsBindingObserver` 就够，不必引这个库。需要过滤来电/通知栏这类打断，才值得用 `FlLifecycleManager` 或 `observeAppLifecycle`。
-
----
-
-## 15. 几个容易误解的语义（README 未必讲透）
-
-下面几条以前 README 写错或没写，现已修正；这里保留结论，因为它们仍然是最容易想反的地方。
-
-### 没有 `ModalRoute` 时，并非四个可见性事件全废
-
-失效的只有**路由驱动的转场**——被覆盖 / 被揭开时的 pause/stop/start/resume，以及两个转场动画事件和 `onPageContextReady` 本身。
-
-首帧的 `onPageStart` + `onPageResume` **照常触发**（首帧门禁只在已拿到 `ModalRoute` 时才生效），`onPagePause` + `onPageStop` 在 `dispose` 时补发。测试 `'a page with no ModalRoute still starts on its first frame'`（`FlPageLifecycleMixin` 和 `FlPageRouteMixin` 各一份）钉的就是这个。
-
-**实用含义**：给一个不在任何路由里的 widget 混入 mixin 是有意义的——能拿到「这个 widget 活着的这段时间」的成对启停。
-
-### `FlPageRouteMixin` 是有幂等和补发的
-
-`_hasAppear` 让 `onRouteStart` / `onRouteStop` 一次性；`routePageResume()` 在从未出现过时会补发 start+resume；`routePageStop()` 先发 `onRoutePause` 再发 `onRouteStop`；`dispose` 补发 pause/stop 对。
-
-真正**没有**守卫的只有 `routePagePause()`——无条件触发，哪怕页面从未出现或已经 pause 过。它与 `FlPageLifecycleMixin` 的真实差别是：不区分弹窗（`PopupRoute` 覆盖也按 pause 转发）、不管 PageView 页码。
-
-### `dispose` 的顺序决定了哪些字段还能读
-
-顺序是：App 委托 detach → 补发 pause/stop → 路由委托 detach（退订 observer + 解绑动画）→ PageView 委托 detach → `onPageDispose`。
-
-补发早于注销是有意的，所以 `routeName` / `arguments` 在 `onPageStop` 里仍可读，到 `onPageDispose` 就是 `null` 了。
-
-### `example/` 里能对照的写法
-
-`example/` 覆盖全部入口，每个 demo 带一块实时事件日志面板，想确认某个事件的真实时序时跑一遍最快。几个值得抄的：
-
-- `example/lib/src/widgets/lifecycle_log.dart` 的 `DemoLogMixin`：`mixin X<T extends StatefulWidget> on State<T>, FlPageLifecycleMixin<T>` 加单一 `onLifecycleStateChanged` 出口——项目里统一埋点就是这个形状。
-- `example/lib/src/page_view_page.dart`：嵌套 `PageView` + `TabBarView`，每个子页 `observePageView => true` 配 `AutomaticKeepAliveClientMixin`。
-- `example/lib/src/controller_page.dart`：`FlPageControllerMixin` 的两处转发，以及 `onPageContextReady(BuildContext?)` 这个签名差异。
-- `example/lib/src/lifecycle_view_page.dart`：`FlPageLifecycleView` 的整页用法，和只包一小块子树做曝光统计的用法。
+# 排错（按症状查，编号被脚本输出引用，勿改）
+
+| # | 症状 | 原因 | 改法 |
+|---|---|---|---|
+| 1 | 四个可见性回调全不来，动画回调正常；或只有某些页面不来 | 漏注册观察者，不抛异常；debug 提示每进程只打一遍 | 根挂 `FlRouteObserver()`，每个嵌套 `Navigator` 各挂新 `FlRouteObserverProxy()`，见 `sc-route.md` §9 |
+| 2 | 弹 dialog/bottomSheet 时资源被误释放 | 用了 `isCurrent`，任何路由压上来它都是 false | 可见用 `isPageAppeared`，可交互用 `isPageResumed` |
+| 3 | 事件收到两遍，或某个状态机完全不跑 | 叠加了库里多个入口 mixin | 只留 `FlPageLifecycleMixin`；App 事件开 `observeAppLifecycle`，动画回调它本来就有 |
+| 4 | 子页首帧全部 start / 子页可见性永远不变 | 包了 Scope 没开 `observePageIndex` / 开了没包 | 两处都做；`controller` 只收三种类型；一个 `PageController` 别给多个 `PageView` 共用 |
+| 5 | debug 断言「开关被改」 | 开关取值跟着 widget/state 变了 | 返回字面常量；条件行为放回调里判断 |
+| 6 | `onAppResume` 等不来 / 自己叠的埋点 mixin 不生效 | 在 `FlPageLifecycleMixin` 上重写 `onLifecycleStateChanged` 或 `appLifecycleChanged` 漏了 `super` | 补 `super`；通常重写具体回调即可，不必重写这两个（`FlAppLifecycleMixin` 的 `appLifecycleChanged` 不需要 `super`） |
+| 7 | 订阅数随重建增长，或第二次订阅无效 | `observeEvent` 写在 `build`/`onPageResume` 里；闭包字面量无法去重 | 只在 `initState` 调一次，传方法引用 |
+| 8 | 某页 pop 后所有页面的事件/订阅失活 | 调了进程级的 `FlGlobalEventBus.destroy()` 或 `FlLifecycleManager.cancel()` | 页面里别调，mixin 已自动清理；它们只用于测试 tearDown（两者都标了 `@visibleForTesting`，业务代码调用会被 analyzer 报出） |
+| 9 | `FlPageControllerMixin` 一个回调都不来 | 它不订阅任何东西；或 `onPageContextReady` 签名写成了 `(String?, Object?)` | 页面转发 `onLifecycleChanged` + `setupRouteInfo`；Controller 上签名是 `(BuildContext? context)`，见 `sc-arch.md` §12 |
+| 10 | `try/catch` 抓不到回调里的异常；或日志里出现 library 为 `fl_page_lifecycle` 的异常，说明是「统计页面停留时长时」「释放 FlPageIndexScope 时」 | 每次分发都有守卫，异常走 `FlutterError.reportError`（library `fl_page_lifecycle`；四个动画回调由 Flutter 自己兜，library 是 Flutter 的）。停留计时、Scope 释放时调到的宿主代码（`routeNameResolver` / `routeKindResolver`、自己实现的 `controller`）抛异常同样被兜住上报，不外溢，也不会把页面留在内存里 | 可能失败的操作在回调里自己包 `try/catch`；后两种说明照着上报里的堆栈修宿主那一侧：resolver 别抛异常，自己实现的 `ValueListenable<int>` 在销毁后 `removeListener` 也要能安全调用 |
+| 11 | `onPageDispose` 里 `routeName` 是 null | dispose 顺序：补发 pause/stop → 注销路由 → 发 dispose | 在 `onPageStop` 读，或 `onPageContextReady` 时存字段 |
+| 12 | 切内层 tab 收不到 start/stop，外层正常 | 嵌套时漏包内层容器，本页静默绑到外层 Scope（debug 提示一次，允许误报） | 每层容器都 `wrapChildren`；页内轮播本该跟外层走的可忽略提示 |
+| 13 | `animateToPage` 掠过的页没埋点 / 翻页事件晚一拍 | 设计如此：滚动容器停稳才提交 | 要划走瞬间响应就配合路由事件或自己听控制器 |
+| 14 | `onPageIndexChanged` 没收到 / 不是相邻页码 | 首次确定页码不发；换页后才挂载的宿主不补发；只报本层；`0→4` 一次报 `(0, 4)` | 要「本页成了当前页」用 `onPageStart` |
+| 15 | debug 断言 `observer.navigator == null` | 同一 observer 实例挂了两个 `Navigator` | 嵌套的每个各 new 一个 `FlRouteObserverProxy()` |
+| 16 | `IndexedStack` 子页可见性不对且无任何提示 | 漏包 Scope；漏包诊断只认 `PageView`/`TabBarView` | `FlPageIndexScope.wrapChildren`，见 `sc-index.md` §16 |
+| 17 | 划回 tab 只有栈顶页复活 | 设计如此：页码驱动的页面不是本栈栈顶时不发 start，盖住它的路由 pop 后补上 | 无需处理，见 `sc-route.md` §17 |
+| 18 | 订阅了却一条停留事件都收不到 | 听的是 `events`（它只有切换事件）；或 `stayEventsEnabled` 关着；或停留还没结束（**结束时**才发）；或所在 `Navigator` 没挂观察者、子页没包 Scope | 用 `on<FlPageStayEvent>()`，两族一起要用 `on<FlTrackEvent>()`；查开关与第 1 条的注册，见 `sc-arch.md` §20 |
+| 19 | 停留时长对不上：比预期长、是 0、同一个页面出现好几条 | dialog / bottom sheet 盖住不算离开，时间连着算；每被盖住、切走、退后台一次各结一条；时长是 `endTime - startTime`，取系统时间，停留期间系统时间被往回调会报 0；一帧都没露面的（`popUntil` 路过、`animateTo` 掠过）不发 | 要总时长按名字自己累加，要「真的离开」筛 `reason == closed`；不要自己再刨后台时间或加时长阈值 |
+| 20 | 关了开关还收到事件，或重新打开后少了一段时长 | 两个开关各管一族，关 `changeEventsEnabled` 不影响停留事件，反之亦然；关 `stayEventsEnabled` 时进行中的那一次直接丢弃、不补发，重新打开从那一刻重新计时 | 两族都不要就两个都关；设计如此，关着的那段不计入 |
+| 21 | 加了停留事件后 `switch (event)` 报没有穷举，或 `events` 的回调里匹配不到停留事件 | `on<FlTrackEvent>()` / `on<FlPageStayEvent>()` 的 `switch` 要把 `FlPageRouteStayEvent`、`FlPopupRouteStayEvent`、`FlPageIndexStayEvent` 写全；`events` 的类型是 `FlPageEvent`，里面没有停留事件 | 按订阅的类型写全分支；`events` 上的旧 `switch` 不用动 |
+| 22 | 路由事件的 `result` 总是 `null`，或在 `toMap()` 里找不到返回值 | `result` 只在 pop / remove / replace 时有值，push 恒为 `null`；`popUntil` 路过的、`pushAndRemoveUntil` 清掉的、没传返回值的也是 `null`；它和 `arguments` 一样**不进 `toMap()`**；replace 的返回值属于被换掉的那个路由（`previousRoute`） | 在 `on<FlRouteChangeEvent>()` 的监听里读 `e.result`，按 `e.action` 区分；页面自己要拿返回值用 `await Navigator.push(...)`，见 `sc-route.md` §19 |
+| 23 | 明明给子页起了名字 / 给了 path，换页事件的 `to` 还是 `TabBarView_4`、`/home/PageView_7` 这样的默认值 | 手写 `FlPageIndexScope(path: ..., pageName: ...)` 时要等这一页挂载后才登记；`jumpToPage`、不带动画切 tab（`animationDuration: Duration.zero`）在目标页构建之前就提交了换页，查不到。也可能是 `paths` / `names` 里这一项本来就是 `null` | 改用 `wrapChildren(paths: [...], names: [...])` / `wrapItemBuilder(pathBuilder: ..., nameBuilder: ...)`，它们带着整层的表；检查列表与 `children` 一一对应。用 `to.isDefaultName` 可以在上报前发现漏起名的页 |
+| 24 | 路由事件的 `from.path` 没带上当时的 tab，只有 `/home`；或明明停在某个 tab，`from.path` 却是 `/home` | 子页只在**从它里面发起**导航时才补：按的是页面自己（tab 外面）的按钮，或是没有点击的导航（定时器、回调里 push、深链）而最近那次按下落的页已经不在显示（比如横滑切 tab 后还没点新页），都只用路由自己的 path，这是设计如此。另外：那个 tab 既没给 path 也没起名；读的是停留事件（只到路由自己）；读的是刚 push 进来的路由；看的是 `from.name`（恒为路由名） | 从 tab 里面的按钮发起导航就会带上 tab；要让 tab 进 `path` 就用 `wrapChildren(paths:)` 给它 path（或 `names:` 起名），读 `e.from?.path`；tab 级停留用 `FlPageIndexStayEvent`，见 `sc-route.md` §19 |
+| 25 | 路由事件的 `from.path` / `to.path` 是 `null`；或 `path` 里少了路由名后面的 `?token=…` | 那个路由没有名字：`Navigator.push(MaterialPageRoute(...))` 没设 `settings`、弹层没设 `routeSettings`、也没配 `routeNameResolver`。无名路由的 `path` 一律为 `null`——嵌套栈里的不借用外层 tab 的 path，里面有子页也不补，否则会和栈根页面同一个 path、或只剩和真路由撞名的裸 `/a`。路由名的 query / fragment 不进 `path`，是设计如此（`name` 里还在） | 给路由起名：`MaterialPageRoute(settings: const RouteSettings(name: '/detail'), ...)`，弹层 `showDialog(routeSettings: ...)`，或统一设 `FlPageTracker.instance.routeNameResolver`。要原样的路由名读 `name`，上报标识读 `path` |
+| 26 | 首页（或启动时就在的 tab）一直没有停留事件 / 换页事件，后面打开的页面都正常；debug 控制台有一条「FlPageTracker 第一次被用到时，已经有路由进了栈…」 | `FlPageTracker` 第一次被用到时才接入页面生命周期，在那之前已经进栈的路由、已经挂载的子页不会被跟踪。订阅写在了某个页面的 `initState`、或 `runApp` 之后的异步初始化里 | 把第一次使用挪到 `main()` 里、`runApp` 之前：`FlPageTracker.instance.on<FlTrackEvent>().listen(...)`；暂时还没法订阅（要等 SDK 初始化）就先调一次 `FlPageTracker()`，之后再订阅 |
+| 27 | iOS 侧滑返回一开始拖，首屏逻辑（放在 `onPageEnterAnimationStart` 里的请求、弹窗）又跑了一遍；或离开埋点放在 `onPageLeaveAnimationStart`，拖一半放弃时没报、真返回时又比预期晚 | iOS 侧滑开始拖动时手势直接改动画的值，方向沿用入场时的 forward，收到的是 **`onPageEnterAnimationStart`**，不是 leaveStart；拖一半放弃再收到 `onPageEnterAnimationEnd`；松手确定返回时才发 `onPageLeaveAnimationStart` → `onPageLeaveAnimationEnd`（Flutter 3.47 实测） | 首屏逻辑放 `onPageInit` / `onPageContextReady`，推迟的重活放 `onPageEnterAnimationEnd` 并自己做幂等；离开埋点、释放资源放 `onPageLeaveAnimationEnd` 或 `onPageDispose`；要「用户开始往外拖」这个时机，没有可靠回调，别用动画回调去猜 |
+| 28 | 只在 **iOS 模拟器**上：App 刚启动就快速甩动列表后，点击全部没反应（没有水波纹、跳不了页），拖动却能滚；日志没有异常，重新启动进程也不好，回桌面再打开才恢复 | 与本库无关：模拟器注入的那次甩动丢了抬起事件，Flutter 一直认为有一根手指按着（`GestureBinding` 里残留一个触点），后续点击被吞掉。不含本库的纯 Flutter App 同样能复现 | 按 HOME 回桌面再打开 App；自动化测试里不要在启动后立刻注入快速甩动，先等首帧稳定。别为此去改生命周期代码 |
+
+其他症状：`setState() called during build` → `sc-arch.md` §14；`popUntil` 后中间层闪一对 start/stop → `sc-route.md` §6。
+
+## 易想反的三点
+
+- **没有 `ModalRoute` 的 widget 混入 mixin 仍有事件**：首帧 start + resume 照发，pause + stop 在被移出树时补发。失效的只有路由驱动的转场、转场动画回调和 `onPageContextReady`。
+- **`FlPageRouteMixin` 有幂等和补发**：start/stop 一次性，被移出树时补发。只有 `onRouteResume` / `onRoutePause` 不判重。它不管页码、没有统一出口。
+- **已知缺口**：弹窗被 `pushReplacement` 换成页面，或弹窗不关直接在上面 push 页面，下层页面收不到 stop，`isPageAppeared` 仍为 true，直到上层 pop。要精确时长就先 `pop` 弹窗再 `push`。
+
+## 选型与原生替代
+
+**本库是页面级的。** 接入对象应当是路由页，或 `PageView` / `TabBarView` / `IndexedStack` 的子页。给页面里的普通 Widget（按钮、卡片、列表项）加生命周期回调，收到的只是所在页面的事件，「回调不来 / 来得不对」多半就是这个原因。判定办法见主文件第 2 节，`verify_api_names.py --only-diagnose` 会对这类接入给出 ⚠️。
+
+本库不检测：widget 滚出视口、露出百分比（用 `visibility_detector`）；同一路由内被不透明 widget 盖住（都不检测）。信息流自动播视频两个一起用。
+
+用户不装本库时如实说明原生方案的局限：
+
+| 需求 | 原生替代 | 局限 |
+|---|---|---|
+| 页面可见性 | `RouteAware` + `RouteObserver` | 分不出弹窗覆盖；`pushAndRemoveUntil`/`popUntil` 给被盖住的页面误发事件；配对要自己保证 |
+| App 前后台 | `didChangeAppLifecycleState` / `AppLifecycleListener` | 来电、下拉通知栏被当成回到前台 |
+| 页码容器子页 | 自己听 `PageController`/`TabController` | 嵌套判定、停稳时机、配对都要自己写 |

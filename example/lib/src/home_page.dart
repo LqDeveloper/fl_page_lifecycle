@@ -1,173 +1,225 @@
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 
-/// 首页：列出库内提供的各个 Mixin，点进去是对应的示例页。
+import 'widgets/demo_theme.dart';
+
+/// 首页：iOS「设置」风格的分组列表，标题固定在顶部。
 class HomePage extends StatelessWidget {
   const HomePage({super.key});
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('fl_page_lifecycle 示例')),
-      body: ListView.separated(
-        padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
-        itemCount: _entries.length,
-        separatorBuilder: (_, _) => const SizedBox(height: 12),
-        itemBuilder: (context, index) => _MixinCard(entry: _entries[index]),
+      appBar: const DemoAppBar(title: 'fl_page_lifecycle'),
+      body: ListView(
+        padding: const EdgeInsets.fromLTRB(16, 20, 16, 40),
+        children: [
+          for (final section in _sections) ...[
+            GroupedSection(
+              header: section.title,
+              footer: section.footer,
+              separatorIndent: 57,
+              children: [
+                for (final entry in section.entries) _EntryRow(entry: entry),
+              ],
+            ),
+            const SizedBox(height: 26),
+          ],
+        ],
       ),
     );
   }
 }
 
-/// 单个 Mixin 的入口卡片。
-class _MixinCard extends StatelessWidget {
-  const _MixinCard({required this.entry});
+class _EntryRow extends StatelessWidget {
+  const _EntryRow({required this.entry});
 
-  final _MixinEntry entry;
+  final _Entry entry;
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
+    final c = DemoColors.of(context);
 
-    return Card(
-      clipBehavior: Clip.antiAlias,
-      margin: EdgeInsets.zero,
-      child: InkWell(
-        onTap: () => Navigator.of(context).pushNamed(entry.path),
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Container(
-                width: 44,
-                height: 44,
-                decoration: BoxDecoration(
-                  color: scheme.secondaryContainer,
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Icon(
-                  entry.icon,
-                  size: 22,
-                  color: scheme.onSecondaryContainer,
-                ),
+    return InkWell(
+      onTap: () => Navigator.of(context).pushNamed(entry.path),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 9, 12, 9),
+        child: Row(
+          children: [
+            Container(
+              width: 29,
+              height: 29,
+              decoration: BoxDecoration(
+                color: entry.tint.of(c),
+                borderRadius: BorderRadius.circular(7),
               ),
-              const SizedBox(width: 14),
-              Expanded(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      entry.title,
-                      style: theme.textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.w600,
-                        fontFamily: 'monospace',
-                      ),
+              child: Icon(entry.icon, size: 17, color: Colors.white),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    entry.title,
+                    style: TextStyle(
+                      color: c.label,
+                      fontSize: 16,
+                      letterSpacing: -0.3,
                     ),
-                    const SizedBox(height: 6),
-                    Text(
-                      entry.description,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: scheme.onSurfaceVariant,
-                        height: 1.5,
-                      ),
-                    ),
-                  ],
-                ),
+                  ),
+                  const SizedBox(height: 1),
+                  Text(
+                    entry.subtitle,
+                    style: TextStyle(color: c.secondaryLabel, fontSize: 12.5),
+                  ),
+                ],
               ),
-              const SizedBox(width: 8),
-              Icon(Icons.chevron_right, size: 20, color: scheme.outline),
-            ],
-          ),
+            ),
+            const SizedBox(width: 8),
+            Icon(
+              CupertinoIcons.chevron_forward,
+              size: 16,
+              color: c.tertiaryLabel,
+            ),
+          ],
         ),
       ),
     );
   }
 }
 
-/// 首页列表项的数据模型。
-class _MixinEntry {
-  const _MixinEntry({
+/// 图标底色，取自 iOS 系统色。
+enum _Tint {
+  blue,
+  indigo,
+  teal,
+  green,
+  orange,
+  pink,
+  purple,
+  red,
+  gray;
+
+  Color of(DemoColors c) => switch (this) {
+    _Tint.blue => c.tint,
+    _Tint.indigo => c.indigo,
+    _Tint.teal => c.teal,
+    _Tint.green => c.green,
+    _Tint.orange => c.orange,
+    _Tint.pink => c.pink,
+    _Tint.purple => c.purple,
+    _Tint.red => c.red,
+    _Tint.gray => c.gray,
+  };
+}
+
+class _Section {
+  const _Section(this.title, this.entries, {this.footer});
+
+  final String title;
+  final List<_Entry> entries;
+  final String? footer;
+}
+
+class _Entry {
+  const _Entry({
     required this.title,
-    required this.description,
+    required this.subtitle,
     required this.icon,
+    required this.tint,
     required this.path,
   });
 
   final String title;
-  final String description;
+  final String subtitle;
   final IconData icon;
+  final _Tint tint;
   final String path;
 }
 
-const _entries = <_MixinEntry>[
-  _MixinEntry(
-    title: 'FlPageLifecycleMixin',
-    description:
-        '完整页面生命周期：可见性状态机 + App 前后台 + 路由转场动画，'
-        '并保证 start 后必跟 resume、stop 前必补 pause。',
-    icon: Icons.auto_awesome_motion_outlined,
-    path: "/FlPageLifecycleMixin",
-  ),
-  _MixinEntry(
-    title: 'FlPageLifecycleMixin-PageViewPage',
-    description:
-        '完整页面生命周期：可见性状态机 + App 前后台 + 路由转场动画 + PageView/TabBarView，'
-        '并保证 start 后必跟 resume、stop 前必补 pause。',
-    icon: Icons.auto_awesome_motion_outlined,
-    path: "/PageViewPage",
-  ),
-  _MixinEntry(
-    title: 'FlPageLifecycleMixin-路由栈批量操作',
-    description:
-        'popUntil 与 pushAndRemoveUntil 下的可见性判定：'
-        '前者的中间层会收到一对配对的 start/stop 瞬态，'
-        '后者留在栈里被新页盖住的那层不该收到 start。',
-    icon: Icons.layers_outlined,
-    path: "/RouteStackPage",
-  ),
-  _MixinEntry(
-    title: 'FlPageLifecycleView',
-    description:
-        '不混入 mixin，事件通过回调拿到：适合 StatelessWidget、'
-        '不想再加 mixin 的页面，或只观测页面里的一小块子树做曝光统计。',
-    icon: Icons.crop_free_outlined,
-    path: "/FlPageLifecycleView",
-  ),
-  _MixinEntry(
-    title: 'FlPageControllerMixin',
-    description:
-        '把生命周期送进 Controller / ViewModel。它自己不订阅任何东西，'
-        '页面必须转发 onLifecycleChanged 与 setupRouteInfo 两处。',
-    icon: Icons.settings_input_component_outlined,
-    path: "/FlPageControllerMixin",
-  ),
-  _MixinEntry(
-    title: 'FlPageRouteMixin',
-    description:
-        '只关心路由：转发 push / pop / remove / replace 事件与转场动画，'
-        '不区分弹窗、不管 PageView，onRoutePause 也不做守卫。',
-    icon: Icons.alt_route_outlined,
-    path: "/FlPageRouteMixin_one",
-  ),
-
-  _MixinEntry(
-    title: 'FlAppLifecycleMixin',
-    description: '只关心 App 前后台，过滤掉通知栏、来电这类短暂中断。',
-    icon: Icons.phone_iphone_outlined,
-    path: "/FlAppLifecycleMixin",
-  ),
-  _MixinEntry(
-    title: 'FlStateEventBusMixin',
-    description: '页面内订阅 / 发布全局事件，订阅随 dispose 自动取消；事件全局广播，不可见的页面同样会收到。',
-    icon: Icons.campaign_outlined,
-    path: "/FlStateEventBusMixin",
-  ),
-  _MixinEntry(
-    title: 'FlAnimationLifecycleMixin',
-    description: '只关心路由转场动画，把重活推迟到入场动画结束后执行，避免掉帧。',
-    icon: Icons.animation_outlined,
-    path: "/FlAnimationLifecycleMixin",
-  ),
+const _sections = <_Section>[
+  _Section('页面生命周期', footer: '每页右上角的「文档」可以查看这一项的用法。', [
+    _Entry(
+      title: 'FlPageLifecycleMixin',
+      subtitle: '弹窗、跳转、路由栈批量操作',
+      icon: CupertinoIcons.square_stack_3d_up,
+      tint: _Tint.blue,
+      path: '/FlPageLifecycleMixin',
+    ),
+    _Entry(
+      title: 'PageView · TabBarView',
+      subtitle: '按页码驱动子页可见性',
+      icon: CupertinoIcons.rectangle_on_rectangle,
+      tint: _Tint.indigo,
+      path: '/PageViewPage',
+    ),
+    _Entry(
+      title: 'IndexedStack',
+      subtitle: 'ValueListenable 驱动，换页当场生效',
+      icon: CupertinoIcons.layers,
+      tint: _Tint.teal,
+      path: '/IndexedStackPage',
+    ),
+    _Entry(
+      title: '多个 Navigator',
+      subtitle: 'FlRouteObserverProxy 接入嵌套路由栈',
+      icon: CupertinoIcons.arrow_branch,
+      tint: _Tint.green,
+      path: '/NestedNavigatorPage',
+    ),
+    _Entry(
+      title: 'FlPageLifecycleView',
+      subtitle: '不混入 mixin，用回调拿到事件',
+      icon: CupertinoIcons.viewfinder,
+      tint: _Tint.orange,
+      path: '/FlPageLifecycleView',
+    ),
+    _Entry(
+      title: 'FlPageControllerMixin',
+      subtitle: '把事件转发进 Controller',
+      icon: CupertinoIcons.slider_horizontal_3,
+      tint: _Tint.pink,
+      path: '/FlPageControllerMixin',
+    ),
+  ]),
+  _Section('单项能力', [
+    _Entry(
+      title: 'FlPageRouteMixin',
+      subtitle: '只关心路由事件',
+      icon: CupertinoIcons.arrow_right_arrow_left,
+      tint: _Tint.purple,
+      path: '/FlPageRouteMixin_one',
+    ),
+    _Entry(
+      title: 'FlAppLifecycleMixin',
+      subtitle: '只关心 App 前后台',
+      icon: CupertinoIcons.device_phone_portrait,
+      tint: _Tint.gray,
+      path: '/FlAppLifecycleMixin',
+    ),
+    _Entry(
+      title: 'FlAnimationLifecycleMixin',
+      subtitle: '只关心路由转场动画',
+      icon: CupertinoIcons.wand_stars,
+      tint: _Tint.red,
+      path: '/FlAnimationLifecycleMixin',
+    ),
+  ]),
+  _Section('全局', [
+    _Entry(
+      title: 'FlPageTracker',
+      subtitle: '所有页面切换的统一出口',
+      icon: CupertinoIcons.chart_bar_alt_fill,
+      tint: _Tint.blue,
+      path: '/FlPageTracker',
+    ),
+    _Entry(
+      title: 'FlStateEventBusMixin',
+      subtitle: '页面内收发全局事件',
+      icon: CupertinoIcons.antenna_radiowaves_left_right,
+      tint: _Tint.orange,
+      path: '/FlStateEventBusMixin',
+    ),
+  ]),
 ];

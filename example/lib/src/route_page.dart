@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:flutter/cupertino.dart';
 import 'package:fl_page_lifecycle/fl_page_lifecycle.dart';
 
 import 'widgets/demo_scaffold.dart';
@@ -11,7 +11,7 @@ class RouteOnePage extends StatelessWidget {
   @override
   Widget build(BuildContext context) => const _RouteDemoPage(
     name: 'RouteOnePage',
-    hint: '只转发路由事件，不做幂等与补发：route 事件原样到达，弹窗与跳转的差异一目了然。',
+    hint: '只转发路由事件：弹窗只有 pause，跳转才有 stop。',
     pushRoute: '/FlPageRouteMixin_two',
   );
 }
@@ -23,7 +23,7 @@ class RouteTwoPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) => const _RouteDemoPage(
     name: 'RouteTwoPage',
-    hint: '返回上一页时，本页会依次收到 onRoutePause / onRouteStop 与退场动画事件。',
+    hint: '返回时本页依次收到 pause、stop 和退场动画事件。',
   );
 }
 
@@ -52,34 +52,31 @@ class _RouteDemoPageState extends State<_RouteDemoPage> with FlPageRouteMixin {
   Widget build(BuildContext context) {
     final push = widget.pushRoute;
     return DemoScaffold(
-      title: 'FlPageRouteMixin · ${widget.name}',
+      doc: 'route_page',
+      title: widget.name,
       hint: widget.hint,
       log: _log,
       actions: [
         DemoAction(
-          icon: Icons.chat_bubble_outline,
+          icon: CupertinoIcons.chat_bubble,
           label: '弹窗',
-          effect: 'onRoutePause',
           onTap: () => DemoOverlays.showAlert(context),
         ),
         DemoAction(
-          icon: Icons.vertical_align_bottom,
+          icon: CupertinoIcons.arrow_down_to_line,
           label: 'BottomSheet',
-          effect: 'onRoutePause',
           onTap: () => DemoOverlays.showSheet(context),
         ),
         if (push != null)
           DemoAction(
-            icon: Icons.arrow_forward,
+            icon: CupertinoIcons.arrow_up_right_square,
             label: '跳转下一页',
-            effect: 'onRouteStop',
             onTap: () => Navigator.of(context).pushNamed(push),
           )
         else
           DemoAction(
-            icon: Icons.arrow_back,
+            icon: CupertinoIcons.arrow_left,
             label: '返回',
-            effect: 'stop → LeaveAnimEnd',
             onTap: () => Navigator.of(context).pop(),
           ),
       ],

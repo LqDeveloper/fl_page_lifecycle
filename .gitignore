@@ -29,4 +29,19 @@ migrate_working_dir/
 .flutter-plugins-dependencies
 /build/
 /coverage/
-/package分析报告.md
+/package分析报告*.md
+
+# ── 凭据与本机配置：任何情况下都不该入库或发布 ────────────────────────
+.env
+.env.*
+*.jks
+*.keystore
+key.properties
+*.p12
+*.pfx
+*.p8
+*.pem
+*.key
+*.mobileprovision
+google-services.json
+GoogleService-Info.plist

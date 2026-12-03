@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 
 import 'package:meta/meta.dart';
 
+import '../lifecycle/fl_lifecycle_guard.dart';
+
 /// 把 `ModalRoute.animation` 的状态变化翻译成四个转场回调。
 ///
 /// 只做这一件事，不碰路由订阅、不持有页面可见性状态——`FlPageRouteDelegate`
@@ -91,23 +93,23 @@ class FlRouteAnimationBinding {
   }
 
   /// forward -> completed -> reverse -> dismissed
+  ///
+  /// 回调统一包 [FlLifecycleGuard]，理由与 `FlAppLifecycleDelegate` 相同：调用方
+  /// 是动画的状态通知，不是页面的调用链，宿主抛异常本来就不会影响别的监听器
+  /// （`notifyStatusListeners` 会逐个捕获），包它是为了**统一上报通道**。不包的话
+  /// 异常以 `animation library` 的名义上报，崩溃收集端看不出是生命周期回调里
+  /// 出的错。`FlPageRouteMixin` 与 `FlAnimationLifecycleMixin` 直接把宿主回调
+  /// 交给这里，只能在这一处兜住；`FlPageLifecycleMixin` 自己的 `_emit` 已经包过，
+  /// 外面再包一层没有副作用。
   void _handleStatus(AnimationStatus status) {
     if (_detached) {
       return;
     }
-    switch (status) {
-      case AnimationStatus.forward:
-        _onEnterStart();
-        break;
-      case AnimationStatus.completed:
-        _onEnterEnd();
-        break;
-      case AnimationStatus.reverse:
-        _onLeaveStart();
-        break;
-      case AnimationStatus.dismissed:
-        _onLeaveEnd();
-        break;
-    }
+    FlLifecycleGuard.run(switch (status) {
+      AnimationStatus.forward => _onEnterStart,
+      AnimationStatus.completed => _onEnterEnd,
+      AnimationStatus.reverse => _onLeaveStart,
+      AnimationStatus.dismissed => _onLeaveEnd,
+    }, context: '分发转场动画回调时');
   }
 }

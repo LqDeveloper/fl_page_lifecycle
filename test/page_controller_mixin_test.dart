@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -126,4 +128,120 @@ void main() {
       expect(probe.arguments, <String, String>{'id': '7'});
     });
   });
+
+  group('FlPageControllerMixin 页面状态', () {
+    test('转场动画与 App 事件不改变 isPageResume / isPagePause', () {
+      final probe = _Probe();
+      probe.onLifecycleChanged(FlLifecycleState.onPageStart);
+      probe.onLifecycleChanged(FlLifecycleState.onPageResume);
+
+      for (final state in <FlLifecycleState>[
+        FlLifecycleState.onPageEnterAnimationEnd,
+        FlLifecycleState.onAppInactive,
+        FlLifecycleState.onAppResume,
+        FlLifecycleState.onPageLeaveAnimationStart,
+      ]) {
+        probe.onLifecycleChanged(state);
+        expect(probe.isPageResume, isTrue, reason: '$state 不该改变页面状态');
+        expect(probe.isPagePause, isFalse, reason: '$state 不该改变页面状态');
+      }
+      expect(probe.lifecycleState, FlLifecycleState.onPageLeaveAnimationStart);
+    });
+
+    test('stop 与 dispose 把两个状态都清掉', () {
+      for (final last in <FlLifecycleState>[
+        FlLifecycleState.onPageStop,
+        FlLifecycleState.onPageDispose,
+      ]) {
+        final probe = _Probe();
+        probe.onLifecycleChanged(FlLifecycleState.onPageResume);
+        probe.onLifecycleChanged(FlLifecycleState.onPagePause);
+        probe.onLifecycleChanged(last);
+
+        expect(probe.isPageResume, isFalse, reason: '$last');
+        expect(probe.isPagePause, isFalse, reason: '$last');
+      }
+    });
+
+    test('回调里读到的是新状态', () {
+      final probe = _StateReader();
+      probe.onLifecycleChanged(FlLifecycleState.onPageResume);
+      probe.onLifecycleChanged(FlLifecycleState.onPagePause);
+
+      expect(probe.seen, <String>['resume:true', 'pause:true']);
+    });
+
+    testWidgets('页面 push 进来后为 resume，弹窗盖住为 pause，关掉弹窗回到 resume', (
+      tester,
+    ) async {
+      final nav = GlobalKey<NavigatorState>();
+      final controller = _Probe();
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: nav,
+          navigatorObservers: <NavigatorObserver>[FlRouteObserver.instance],
+          home: const SizedBox.shrink(),
+        ),
+      );
+
+      nav.currentState!.push(
+        MaterialPageRoute<void>(builder: (_) => _ForwardingPage(controller)),
+      );
+      await tester.pumpAndSettle();
+      // 改之前这里是 false：最后一个事件是 onPageEnterAnimationEnd。
+      expect(
+        controller.lifecycleState,
+        FlLifecycleState.onPageEnterAnimationEnd,
+      );
+      expect(controller.isPageResume, isTrue);
+      expect(controller.isPagePause, isFalse);
+
+      final dialogContext = tester.element(find.byType(_ForwardingPage));
+      unawaited(
+        showDialog<void>(
+          context: dialogContext,
+          builder: (_) => const SizedBox.shrink(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(controller.isPageResume, isFalse);
+      expect(controller.isPagePause, isTrue);
+
+      nav.currentState!.pop();
+      await tester.pumpAndSettle();
+      expect(controller.isPageResume, isTrue);
+      expect(controller.isPagePause, isFalse);
+    });
+  });
+}
+
+class _StateReader with FlPageControllerMixin {
+  final List<String> seen = <String>[];
+
+  @override
+  void onPageResume() => seen.add('resume:$isPageResume');
+
+  @override
+  void onPagePause() => seen.add('pause:$isPagePause');
+}
+
+class _ForwardingPage extends StatefulWidget {
+  const _ForwardingPage(this.controller);
+
+  final FlPageControllerMixin controller;
+
+  @override
+  State<_ForwardingPage> createState() => _ForwardingPageState();
+}
+
+class _ForwardingPageState extends State<_ForwardingPage>
+    with FlPageLifecycleMixin {
+  @override
+  void onLifecycleStateChanged(FlLifecycleState state) {
+    super.onLifecycleStateChanged(state);
+    widget.controller.onLifecycleChanged(state, context: context);
+  }
+
+  @override
+  Widget build(BuildContext context) => const SizedBox.shrink();
 }

@@ -1,104 +1,124 @@
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 
+import 'demo_theme.dart';
 import 'lifecycle_log.dart';
 
-/// 各示例页共用的骨架：顶部说明 → 操作区 → 底部实时事件日志。
+/// 示例页上的一个操作。
+///
+/// 点下去时 [DemoScaffold] 会先往日志里插一行分段标题（操作名），再执行
+/// [onTap]——于是日志读起来就是「点了什么 → 发生了什么」。
+class DemoAction {
+  const DemoAction({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+}
+
+/// 各示例页共用的骨架：说明 → 操作分组 →（可选的额外区域）→ 日志分组。
 class DemoScaffold extends StatelessWidget {
   const DemoScaffold({
     super.key,
     required this.title,
     required this.log,
+    this.doc,
     this.hint,
     this.actions = const [],
+    this.extra,
     this.logTitle,
     this.appBar = true,
     this.bottomNavigationBar,
-    this.footer,
   });
 
   final String title;
 
-  /// 顶部一句话说明本页在演示什么。
+  /// 本页的使用文档（`assets/docs/` 下的文档名，不带 `.md`），导航栏右侧的
+  /// 「文档」按钮打开它。外层已有导航栏（[appBar] 为 false）时由外层负责。
+  final String? doc;
+
+  /// 一两句话：这页在演示什么、该看什么。
   final String? hint;
 
-  /// 操作区的按钮 / 卡片。
-  final List<Widget> actions;
+  final List<DemoAction> actions;
+
+  /// 放在操作和日志之间的内容，比如内嵌的 TabBarView。
+  final Widget? extra;
 
   final LifecycleLogController log;
 
   final String? logTitle;
 
-  /// PageView 的子页由外层统一提供 AppBar 时置 false。
+  /// 外层已经有导航栏（PageView 的子页、嵌套 Navigator 里的页）时置 false，
+  /// 标题改为显示在正文顶部。
   final bool appBar;
 
   final Widget? bottomNavigationBar;
 
-  /// 操作区与日志面板之间的补充内容，只有个别示例页会用到。
-  final Widget? footer;
-
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
+    final c = DemoColors.of(context);
 
     return Scaffold(
-      appBar: appBar
-          ? AppBar(
-              title: Text(
-                title,
-                style: const TextStyle(fontFamily: 'monospace', fontSize: 16),
-              ),
-            )
-          : null,
+      appBar: appBar ? DemoAppBar(title: title, doc: doc, log: log) : null,
       bottomNavigationBar: bottomNavigationBar,
       body: SafeArea(
         top: !appBar,
+        bottom: bottomNavigationBar == null,
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              if (hint != null) ...[
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+              if (!appBar)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(4, 16, 4, 0),
+                  child: Text(
+                    title,
+                    style: TextStyle(
+                      color: c.label,
+                      fontSize: 22,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: -0.5,
+                    ),
+                  ),
+                ),
+              if (hint != null)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(4, 10, 4, 0),
+                  child: Text(
+                    hint!,
+                    style: TextStyle(
+                      color: c.secondaryLabel,
+                      fontSize: 13,
+                      height: 1.4,
+                    ),
+                  ),
+                ),
+              if (actions.isNotEmpty) ...[
+                const SizedBox(height: 18),
+                GroupedSection(
+                  header: '操作',
+                  separatorIndent: 48,
                   children: [
-                    Icon(
-                      Icons.lightbulb_outline,
-                      size: 16,
-                      color: theme.colorScheme.outline,
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        hint!,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: theme.colorScheme.onSurfaceVariant,
-                          height: 1.5,
-                        ),
+                    for (final action in actions)
+                      GroupedActionRow(
+                        icon: action.icon,
+                        label: action.label,
+                        onTap: () {
+                          log.mark(action.label);
+                          action.onTap();
+                        },
                       ),
-                    ),
                   ],
                 ),
-                const SizedBox(height: 14),
               ],
-              if (actions.isNotEmpty) ...[
-                LayoutBuilder(
-                  builder: (context, constraints) {
-                    // 一行放三个：减去两道间距后三等分。
-                    const spacing = 8.0;
-                    final width = (constraints.maxWidth - spacing * 2) / 3;
-                    return Wrap(
-                      spacing: spacing,
-                      runSpacing: spacing,
-                      children: [
-                        for (final action in actions)
-                          SizedBox(width: width, child: action),
-                      ],
-                    );
-                  },
-                ),
-                const SizedBox(height: 14),
-              ],
-              if (footer != null) ...[footer!, const SizedBox(height: 14)],
+              if (extra != null) ...[const SizedBox(height: 18), extra!],
+              const SizedBox(height: 18),
               Expanded(
                 child: LifecycleLogPanel(controller: log, title: logTitle),
               ),
@@ -110,87 +130,21 @@ class DemoScaffold extends StatelessWidget {
   }
 }
 
-/// 操作区按钮：一个图标 + 主标题 + 说明这一步会触发什么。
-class DemoAction extends StatelessWidget {
-  const DemoAction({
-    super.key,
-    required this.icon,
-    required this.label,
-    required this.effect,
-    required this.onTap,
-  });
-
-  final IconData icon;
-  final String label;
-
-  /// 点下去预期会看到哪些事件。
-  final String effect;
-
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-
-    return Material(
-      color: scheme.surfaceContainerHighest,
-      borderRadius: BorderRadius.circular(10),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Row(
-                children: [
-                  Icon(icon, size: 13, color: scheme.primary),
-                  const SizedBox(width: 4),
-                  Flexible(
-                    child: Text(
-                      label,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.labelMedium?.copyWith(
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 2),
-              Text(
-                effect,
-                style: theme.textTheme.labelSmall?.copyWith(
-                  fontSize: 10,
-                  height: 1.3,
-                  color: scheme.onSurfaceVariant,
-                  fontFamily: 'monospace',
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// 演示用的弹窗与 BottomSheet，各页共用，避免每页重复一遍。
-class DemoOverlays {
-  const DemoOverlays._();
-
-  static void showAlert(BuildContext context) {
-    showDialog<void>(
+/// 演示用的弹窗与底部弹层，各页共用。
+abstract final class DemoOverlays {
+  /// iOS 风格的提示框。`CupertinoDialogRoute` 同样是 `PopupRoute`，
+  /// 下方页面只 pause 不 stop。
+  static void showAlert(BuildContext context, {bool useRootNavigator = true}) {
+    showCupertinoDialog<void>(
       context: context,
-      builder: (_) => AlertDialog(
-        title: const Text('Dialog'),
-        content: const Text('弹窗是 PopupRoute，下方页面仍可见，因此只发 pause，不发 stop。'),
+      useRootNavigator: useRootNavigator,
+      builder: (dialogContext) => CupertinoAlertDialog(
+        title: const Text('弹窗'),
+        content: const Text('弹窗下面的页面仍然可见，所以只 pause，不 stop。'),
         actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
+          CupertinoDialogAction(
+            isDefaultAction: true,
+            onPressed: () => Navigator.of(dialogContext).pop(),
             child: const Text('关闭'),
           ),
         ],
@@ -201,9 +155,26 @@ class DemoOverlays {
   static void showSheet(BuildContext context) {
     showModalBottomSheet<void>(
       context: context,
-      builder: (_) => const SizedBox(
-        height: 160,
-        child: Center(child: Text('BottomSheet 同样是 PopupRoute，关闭后只补 resume。')),
+      builder: (sheetContext) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              GroupedSection(
+                footer: '和弹窗一样，下面的页面只 pause，关闭后 resume。',
+                children: [
+                  GroupedActionRow(
+                    icon: CupertinoIcons.xmark_circle,
+                    label: '关闭',
+                    onTap: () => Navigator.of(sheetContext).pop(),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

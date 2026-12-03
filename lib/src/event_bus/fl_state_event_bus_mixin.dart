@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../lifecycle/fl_lifecycle_guard.dart';
 import 'fl_global_event_bus.dart';
 
 /// 在 `State` 中收发全局事件的 mixin，订阅由本 mixin 在 `dispose` 中自动取消。
@@ -30,6 +31,9 @@ mixin FlStateEventBusMixin<S extends StatefulWidget> on State<S> {
   /// 已登记的 (事件类型, 回调) 组合，用于挡掉重复订阅，见 [observeEvent]。
   final Set<(Type, Function)> _observed = <(Type, Function)>{};
 
+  /// `dispose` 已经执行过。之后的 [observeEvent] 一律忽略，见那里的说明。
+  bool _eventBusDisposed = false;
+
   Stream<T> _on<T>() {
     return FlGlobalEventBus.observeEvent<T>();
   }
@@ -47,8 +51,22 @@ mixin FlStateEventBusMixin<S extends StatefulWidget> on State<S> {
   /// 彼此不相等，识别不出来，仍然会重复订阅。
   ///
   /// 同一个事件类型配不同的回调是合法的，不受影响。
+  ///
+  /// **页面销毁之后调用会被忽略**（debug 下 `assert` 报错）。典型场景是在异步
+  /// 回调里才订阅、而回来时页面已经关了：这时 `dispose` 早已执行完，新订阅再也
+  /// 不会有人取消，全局总线会一直留住这个页面，回调也会继续在已销毁的 `State`
+  /// 上执行。
   @protected
   void observeEvent<T>(void Function(T event) onData) {
+    if (_eventBusDisposed) {
+      assert(
+        false,
+        'observeEvent<$T> 在 $runtimeType 销毁之后才被调用（常见于异步回调里订阅）。'
+        '这条订阅已被忽略——它不会再有人取消，会让全局总线一直留住这个页面。'
+        '请在 initState 中订阅，或在异步回调里先判断 mounted。',
+      );
+      return;
+    }
     if (!_observed.add((T, onData))) {
       assert(
         false,
@@ -58,12 +76,21 @@ mixin FlStateEventBusMixin<S extends StatefulWidget> on State<S> {
       );
       return;
     }
-    _subscriptions.add(_on<T>().listen(onData));
+    // 包 guard 的理由与 `FlAppLifecycleDelegate` 相同：这里的调用方是
+    // `StreamSubscription`，别的订阅者本来就不受影响，包它是为了让异常与本库
+    // 其余回调一样走 [FlutterError.onError]，而不是作为未捕获的异步错误交给
+    // zone——后者少了 library 与 context 两层信息，且使用方在 widget 测试里
+    // 没法用 `tester.takeException()` 消费掉。
+    _subscriptions.add(
+      _on<T>().listen((event) => FlLifecycleGuard.run(() => onData(event))),
+    );
   }
 
-  /// 向全局总线发布一个 [T] 类型的事件。
+  /// 向全局总线发布一个事件。
   ///
-  /// 所有 `observeEvent<T>()` 的订阅者都会收到，包括本页自己。
+  /// 按事件的**运行时类型**投递：所有订阅了它的类型或其父类型的订阅者都会收到，
+  /// 包括本页自己。泛型参数 [T] 只用于静态检查，不参与路由，见
+  /// `FlGlobalEventBus.dispatchEvent`。
   @protected
   void dispatchEvent<T>(T event) {
     FlGlobalEventBus.dispatchEvent<T>(event);
@@ -72,6 +99,7 @@ mixin FlStateEventBusMixin<S extends StatefulWidget> on State<S> {
   @override
   @mustCallSuper
   void dispose() {
+    _eventBusDisposed = true;
     for (final sub in _subscriptions) {
       unawaited(sub.cancel());
     }

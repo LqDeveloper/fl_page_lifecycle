@@ -1,6 +1,4 @@
-import 'dart:async';
-
-import 'package:flutter/material.dart';
+import 'package:flutter/cupertino.dart';
 import 'package:fl_page_lifecycle/fl_page_lifecycle.dart';
 
 import 'widgets/demo_scaffold.dart';
@@ -51,32 +49,28 @@ class _ControllerPageState extends State<ControllerPage>
   @override
   Widget build(BuildContext context) {
     return DemoScaffold(
+      doc: 'controller_page',
       title: 'FlPageControllerMixin',
-      hint:
-          'Controller 自己不订阅任何东西，事件靠页面转发。'
-          '日志里 page 与 controller 两组一一对应，说明转发通了。',
+      hint: 'Controller 自己不订阅任何东西，事件靠页面转发。page 与 controller 两列一一对应，说明转发通了。',
       log: log,
       actions: [
         DemoAction(
-          icon: Icons.chat_bubble_outline,
+          icon: CupertinoIcons.chat_bubble,
           label: '弹窗',
-          effect: 'pause → resume',
           onTap: () => DemoOverlays.showAlert(context),
         ),
         DemoAction(
-          icon: Icons.arrow_forward,
-          label: '跳转下一页',
-          effect: 'pause → stop → start',
+          icon: CupertinoIcons.arrow_up_right_square,
+          label: '跳转',
           onTap: () => Navigator.of(context).pushNamed('/FlPageRouteMixin_two'),
         ),
         DemoAction(
-          icon: Icons.info_outline,
-          label: '读 Controller 状态',
-          effect: 'lifecycleState 等',
+          icon: CupertinoIcons.info,
+          label: '读取状态',
           onTap: _controller.dumpState,
         ),
       ],
-      logTitle: '事件日志（page / controller 两侧）',
+      logTitle: '日志 · page / controller',
     );
   }
 }
@@ -91,8 +85,6 @@ class DemoController with FlPageControllerMixin {
 
   final LifecycleLogController log;
 
-  Timer? _poll;
-
   /// 统一出口：先调 super 缓存状态，再记一条日志。
   @override
   void onLifecycleChanged(FlLifecycleState state, {BuildContext? context}) {
@@ -105,42 +97,14 @@ class DemoController with FlPageControllerMixin {
   /// [arguments]（由页面的 `setupRouteInfo` 喂进来）。
   @override
   void onPageContextReady(BuildContext? context) {
-    log.log(
-      '拿到路由信息',
-      detail: 'name=$routeName args=$arguments',
-      tag: 'controller',
-    );
-  }
-
-  @override
-  void onPageResume() {
-    _poll = Timer.periodic(const Duration(seconds: 3), (_) {
-      log.log('轮询一次', tag: 'controller');
-    });
-    log.log('轮询已启动', tag: 'controller');
-  }
-
-  @override
-  void onPagePause() {
-    _poll?.cancel();
-    _poll = null;
-    log.log('轮询已停止', tag: 'controller');
-  }
-
-  /// Controller 没有 dispose，收尾放这里。
-  @override
-  void onPageDispose() {
-    _poll?.cancel();
-    _poll = null;
+    log.log('路由信息', detail: '$routeName', tag: 'controller');
   }
 
   /// 演示随时可读的那几个 getter。
   void dumpState() {
     log.log(
-      '当前状态',
-      detail:
-          'lifecycleState=${lifecycleState.name} '
-          'isPageResume=$isPageResume isForeground=$isForeground',
+      'isPageResume $isPageResume',
+      detail: 'isForeground $isForeground · 最后事件 ${lifecycleState.name}',
       tag: 'controller',
     );
   }

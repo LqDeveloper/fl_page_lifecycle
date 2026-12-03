@@ -11,6 +11,11 @@
   - 行号在文件范围内吗？
   - 「锚点」那行原文在文件里真的存在吗？出现几次？
   - 「现状」代码块里的每一行，是不是真的能在文件里逐字找到？
+  - 报告正文里有没有把**完整的密钥 / 证件号**抄进来？（安全方向的报告必须脱敏）
+
+安全类条目的「现状」不能照抄敏感值，用 ‹已脱敏› 占位；比对时这个占位符匹配
+任意一段内容，其余部分仍须逐字一致。锚点里不能出现占位符——锚点要选不含敏感值
+的那一段（变量名、方法名）。
 
 任何一条对不上，那条问题就不可信。写完报告必须跑一遍，有 FAIL 就回去改，
 不要把没通过校验的报告交出去。
@@ -38,6 +43,7 @@ ANCHOR_RE = re.compile(r'\*\*锚点\*\*\s*`(.+?)`\s*$', re.M)
 FENCE_RE = re.compile(r'```(?:dart|)\n(.*?)```', re.S)
 STATE_BLOCK_RE = re.compile(r'\*\*现状\*\*.*?```(?:dart|)\n(.*?)```', re.S)
 
+MASK = '‹已脱敏›'                                # 安全类条目里敏感值的占位符
 SKIP_LINE = re.compile(r'^\s*(//.*)?$')          # 空行或纯注释行不参与比对
 ELLIPSIS = re.compile(r'^\s*//\s*\.\.\.|^\s*\.\.\.\s*$')
 
@@ -51,6 +57,27 @@ def load(path):
 
 def norm(s):
     return re.sub(r'\s+', ' ', s.strip())
+
+
+def masked_match(line, code_norm):
+    """带 ‹已脱敏› 占位符的一行，是否对得上源码里的某一行。
+
+    占位符匹配任意非空内容，其余部分必须逐字一致——所以它只放过被遮掉的那一段，
+    放不过凭记忆改写的整行。
+    """
+    parts = [re.escape(p) for p in norm(line).split(MASK)]
+    pattern = re.compile('.+?'.join(parts))
+    return any(pattern.fullmatch(c) for c in code_norm)
+
+
+def leaked_secrets(text):
+    """报告正文里是否出现了完整的凭据 / 证件号。扫描模块缺失时跳过，不阻断。"""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    try:
+        import scan_security
+    except ImportError:
+        return []
+    return scan_security.find_secrets_in_text(text)
 
 
 def main():
@@ -82,7 +109,19 @@ def main():
     marks = [(i, m.group(1), m.group(2))
              for i, ln in enumerate(lines) for m in [ISSUE_RE.match(ln)] if m]
     if not marks:
-        print('⚠ 报告里没找到形如 "### P0-1 标题" 的问题条目。'
+        # 一个干净的 package 完全可能没有任何需要展开的条目（只有 P2 / P3 表格，
+        # 或什么都没有）。那是正确结果，不是格式错误——但正文泄密检查照样要做。
+        leaks = leaked_secrets(text)
+        if leaks:
+            print(f'❌ 报告正文里出现了 {len(leaks)} 处未脱敏的敏感值：')
+            for no, kind in leaks[:20]:
+                print(f'      ✗ 报告第 {no} 行: {kind}')
+            sys.exit(1)
+        if re.search(r'^##\s*一、问题索引', text, re.M):
+            print('✅ 报告里没有展开的问题条目（没有形如 "### P0-1 标题" 的小节），'
+                  '无定位可校验；正文未发现未脱敏的敏感值。')
+            sys.exit(0)
+        print('⚠ 报告里既没有问题条目，也没有「一、问题索引」一节。'
               '格式不符合模板，无法校验——请按 report-template.md 的结构重写。')
         sys.exit(2)
 
@@ -129,8 +168,13 @@ def main():
         elif rel and src(rel) is not None:
             code = src(rel)
             needle = norm(anchor.group(1))
+            if MASK in needle:
+                problems.append('锚点里不能有 ‹已脱敏› 占位符 → 换成这一行里不含敏感值的'
+                                '片段（变量名、方法名），机器才能定位')
             hits = [i + 1 for i, ln in enumerate(code) if needle in norm(ln)]
-            if not hits:
+            if MASK in needle:
+                pass
+            elif not hits:
                 problems.append(f'锚点在源文件里找不到 → 疑似编造或凭记忆改写: `{anchor.group(1)}`')
             elif len(hits) > 1:
                 warns.append(f'{iid}: 锚点在 {rel} 中出现 {len(hits)} 次（行 '
@@ -147,7 +191,10 @@ def main():
             for ln in st.group(1).splitlines():
                 if SKIP_LINE.match(ln) or ELLIPSIS.match(ln):
                     continue
-                if norm(ln) not in code_norm:
+                if MASK in ln:
+                    if not masked_match(ln, code_norm):
+                        bad.append(ln.strip())
+                elif norm(ln) not in code_norm:
                     bad.append(ln.strip())
             if bad:
                 problems.append(
@@ -207,6 +254,14 @@ def main():
               '涉及行为变化的（内存不再上涨、列表不再卡顿）仍需实际跑一遍确认。\n')
         sys.exit(0)
 
+    leaks = leaked_secrets(text)
+    if leaks:
+        print(f'\n❌ 报告正文里出现了 {len(leaks)} 处**未脱敏**的敏感值'
+              f'——报告会被转发、入库、贴进工单，这等于再泄漏一次：\n')
+        for no, kind in leaks[:20]:
+            print(f'      ✗ 报告第 {no} 行: {kind}')
+        print(f'\n   把这些值换成 {MASK}（只保留变量名和位置），再重新校验。\n')
+
     if fails:
         print(f'\n❌ {len(fails)} 条未通过（这些条目不可信，必须回去核对源码后改正）\n')
         for iid, title, ps in fails:
@@ -219,10 +274,10 @@ def main():
         for w in warns:
             print(f'      · {w}')
         print()
-    if not fails:
+    if not fails and not leaks:
         print('\n✅ 全部条目的文件、行号、锚点、现状代码都能和源码对上。\n')
 
-    sys.exit(1 if fails else 0)
+    sys.exit(1 if fails or leaks else 0)
 
 
 if __name__ == '__main__':

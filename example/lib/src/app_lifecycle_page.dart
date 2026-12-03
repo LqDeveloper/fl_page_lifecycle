@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:flutter/cupertino.dart';
 import 'package:fl_page_lifecycle/fl_page_lifecycle.dart';
 
 import 'widgets/demo_scaffold.dart';
@@ -19,18 +19,15 @@ class _AppLifecyclePageState extends State<AppLifecyclePage>
   @override
   Widget build(BuildContext context) {
     return DemoScaffold(
+      doc: 'app_lifecycle_page',
       title: 'FlAppLifecycleMixin',
-      hint:
-          '把 App 切到后台再切回来看事件。下拉通知栏这类短暂中断只会产生 '
-          'inactive，不会触发 foreground / background。',
+      hint: '把 App 切到后台再切回来。下拉通知栏这类短暂中断只有 inactive，没有 foreground / background。',
       log: _log,
       actions: [
         DemoAction(
-          icon: Icons.info_outline,
-          label: '当前状态',
-          effect: '读取 isForeground',
-          onTap: () =>
-              _log.log('isForeground', detail: isForeground.toString()),
+          icon: CupertinoIcons.info,
+          label: '读取 isForeground',
+          onTap: () => _log.log('isForeground $isForeground'),
         ),
       ],
     );
@@ -51,6 +48,6 @@ class _AppLifecyclePageState extends State<AppLifecyclePage>
   @override
   void appLifecycleChanged(AppLifecycleState state) {
     super.appLifecycleChanged(state);
-    _log.log('appLifecycleChanged', detail: state.name);
+    _log.log('state ${state.name}', detail: 'appLifecycleChanged');
   }
 }

@@ -1,11 +1,15 @@
+import 'dart:async';
+
 import 'package:fl_page_lifecycle/fl_page_lifecycle.dart';
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 
 import 'widgets/demo_scaffold.dart';
+import 'widgets/demo_theme.dart';
 import 'widgets/lifecycle_log.dart';
 
 /// PageView 场景：三个子页各自混入 `FlPageLifecycleMixin`，
-/// 由 `FlPageViewScope` 下发页码与控制器来驱动可见性。
+/// 由 `FlPageIndexScope` 下发页码与控制器来驱动可见性。
 class PageViewPage extends StatefulWidget {
   const PageViewPage({super.key});
 
@@ -26,7 +30,7 @@ class _PageViewPageState extends State<PageViewPage> {
 
   /// 点击底部导航切页。
   ///
-  /// `jumpToPage` / `animateToPage` 均可：子页的生命周期由 [FlPageViewScope]
+  /// `jumpToPage` / `animateToPage` 均可：子页的生命周期由 [FlPageIndexScope]
   /// 下发的 `PageController` 驱动，两种切法都会通知到监听者。
   void _onTapItem(int index) {
     if (index == _index) return;
@@ -36,23 +40,41 @@ class _PageViewPageState extends State<PageViewPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
+      appBar: const DemoAppBar(
+        title: 'PageView · TabBarView',
+        doc: 'page_view_page',
+      ),
       body: PageView(
         controller: _controller,
         physics: const NeverScrollableScrollPhysics(),
         onPageChanged: (index) => setState(() => _index = index),
         // 包一层 Scope，页码自动下发，子页无需再声明 pageIndex。
-        children: FlPageViewScope.wrapChildren(
+        children: FlPageIndexScope.wrapChildren(
           controller: _controller,
+          // 每一页的 path：FlPageTracker 的事件里拼成 /PageViewPage/one。
+          paths: const ['/one', '/two', '/three'],
           children: const [PageOne(), PageTwo(), PageThree()],
         ),
       ),
-      bottomNavigationBar: NavigationBar(
+      bottomNavigationBar: DemoNavigationBar(
         selectedIndex: _index,
         onDestinationSelected: _onTapItem,
         destinations: const [
-          NavigationDestination(icon: Icon(Icons.looks_one), label: 'PageOne'),
-          NavigationDestination(icon: Icon(Icons.looks_two), label: 'PageTwo'),
-          NavigationDestination(icon: Icon(Icons.tab), label: 'TabBarView'),
+          NavigationDestination(
+            icon: Icon(CupertinoIcons.square),
+            selectedIcon: Icon(CupertinoIcons.square_fill),
+            label: 'PageOne',
+          ),
+          NavigationDestination(
+            icon: Icon(CupertinoIcons.square_on_square),
+            selectedIcon: Icon(CupertinoIcons.square_fill_on_square_fill),
+            label: 'PageTwo',
+          ),
+          NavigationDestination(
+            icon: Icon(CupertinoIcons.square_grid_2x2),
+            selectedIcon: Icon(CupertinoIcons.square_grid_2x2_fill),
+            label: 'TabBarView',
+          ),
         ],
       ),
     );
@@ -72,10 +94,12 @@ class _PageOneState extends State<PageOne>
   @override
   final log = LifecycleLogController(name: 'PageOne');
 
-  /// 两个开关默认都是 false，PageView 子页要按页码驱动可见性、
-  /// 并顺带演示 App 前后台，所以显式打开。
   @override
-  bool get observePageView => true;
+  Set<FlLifecycleState>? get loggedStates => visibilityStates;
+
+  /// PageView 子页要按页码驱动可见性，所以显式打开。
+  @override
+  bool get observePageIndex => true;
 
   @override
   bool get wantKeepAlive => true;
@@ -84,10 +108,9 @@ class _PageOneState extends State<PageOne>
   Widget build(BuildContext context) {
     super.build(context);
     return DemoScaffold(
+      appBar: false,
       title: 'PageOne',
-      hint:
-          '首页在 attach 当场就能确定页码，因此无需任何滑动即发出 start。'
-          '左右滑动或点底部导航切页试试。',
+      hint: '首页一进来就 start，不用等滑动。点底部导航切页，看本页的 stop 与 start。',
       log: log,
     );
   }
@@ -107,7 +130,10 @@ class _PageTwoState extends State<PageTwo>
   final log = LifecycleLogController(name: 'PageTwo');
 
   @override
-  bool get observePageView => true;
+  Set<FlLifecycleState>? get loggedStates => visibilityStates;
+
+  @override
+  bool get observePageIndex => true;
 
   @override
   bool get wantKeepAlive => true;
@@ -116,26 +142,24 @@ class _PageTwoState extends State<PageTwo>
   Widget build(BuildContext context) {
     super.build(context);
     return DemoScaffold(
+      appBar: false,
       title: 'PageTwo',
-      hint: 'PageView 子页同时受页码与路由驱动：翻页发 start / stop，弹窗与跳转照常生效。',
+      hint: '子页同时跟着页码和路由走：翻页 start / stop，弹窗与跳转照常生效。',
       log: log,
       actions: [
         DemoAction(
-          icon: Icons.chat_bubble_outline,
+          icon: CupertinoIcons.chat_bubble,
           label: '弹窗',
-          effect: 'pause → resume',
           onTap: () => DemoOverlays.showAlert(context),
         ),
         DemoAction(
-          icon: Icons.vertical_align_bottom,
+          icon: CupertinoIcons.arrow_down_to_line,
           label: 'BottomSheet',
-          effect: 'pause → resume',
           onTap: () => DemoOverlays.showSheet(context),
         ),
         DemoAction(
-          icon: Icons.arrow_forward,
-          label: '跳转下一页',
-          effect: 'pause → stop',
+          icon: CupertinoIcons.arrow_up_right_square,
+          label: '跳转',
           onTap: () => Navigator.of(context).pushNamed('/FlPageRouteMixin_two'),
         ),
       ],
@@ -143,7 +167,7 @@ class _PageTwoState extends State<PageTwo>
   }
 }
 
-/// 第三页内部再嵌一个 `TabBarView`，演示 `FlPageViewScope` 对
+/// 第三页内部再嵌一个 `TabBarView`，演示 `FlPageIndexScope` 对
 /// `TabController` 的支持，以及嵌套时可见性按整条 Scope 链判定的行为。
 class PageThree extends StatefulWidget {
   const PageThree({super.key});
@@ -158,24 +182,44 @@ class _PageThreeState extends State<PageThree>
         DemoLogMixin,
         AutomaticKeepAliveClientMixin,
         SingleTickerProviderStateMixin {
-  /// 外层 PageView 与内层 TabBarView 的事件汇总在同一块面板里，
-  /// 用 tag 区分来源，方便观察两层可见性的联动。
+  /// 外层 PageView 与内层 TabBarView 的事件记在同一份日志里，
+  /// 用标签区分来源，方便观察两层可见性的联动。
   @override
   final log = LifecycleLogController(name: 'PageThree');
+
+  @override
+  Set<FlLifecycleState>? get loggedStates => visibilityStates;
 
   @override
   String get logTag => 'PageThree';
 
   @override
-  bool get observePageView => true;
+  bool get observePageIndex => true;
 
   late final _tabController = TabController(length: 2, vsync: this);
+
+  /// 把 FlPageTracker 的切换事件也记进这一页的日志：看 from / to 的 path。
+  /// 外层 PageView 是 /PageViewPage/three，内层 tab 接着拼 /tab_a、/tab_b。
+  late final StreamSubscription<FlPageEvent> _trackerSub;
+
+  @override
+  void initState() {
+    super.initState();
+    _trackerSub = FlPageTracker.instance.events.listen((event) {
+      log.log(
+        'tracker',
+        detail: '${event.from?.path} → ${event.to?.path}',
+        tag: 'path',
+      );
+    });
+  }
 
   @override
   bool get wantKeepAlive => true;
 
   @override
   void dispose() {
+    unawaited(_trackerSub.cancel());
     _tabController.dispose();
     super.dispose();
   }
@@ -183,66 +227,61 @@ class _PageThreeState extends State<PageThree>
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    final theme = Theme.of(context);
 
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text(
-          'PageThree · TabBarView',
-          style: TextStyle(fontFamily: 'monospace', fontSize: 16),
-        ),
-        bottom: TabBar(
-          controller: _tabController,
-          tabs: const [
-            Tab(text: 'Tab A'),
-            Tab(text: 'Tab B'),
-          ],
-        ),
-      ),
-      body: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
-          child: Column(
-            children: [
-              Text(
-                '外层 PageView 与内层 TabBarView 各有一层 Scope。'
-                'Tab 子页的页码来自 TabController，但可见性要求两层都在当前页——'
-                '切走本页时，PageThree 与当前 Tab 会一起 stop。',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
-                  height: 1.5,
-                ),
+    return DemoScaffold(
+      appBar: false,
+      title: 'PageThree · TabBarView',
+      hint:
+          '外层 PageView 与内层 TabBarView 各包一层 Scope。切走本页时，'
+          'PageThree 和当前的 Tab 一起 stop。',
+      log: log,
+      logTitle: '日志 · 外层页 + 内层 Tab',
+      actions: [
+        DemoAction(
+          icon: CupertinoIcons.arrow_up_right_square,
+          label: 'push 页面（看 tracker 的 from.path）',
+          onTap: () => Navigator.of(context, rootNavigator: true).push(
+            MaterialPageRoute<void>(
+              settings: const RouteSettings(name: '/page_view/detail'),
+              builder: (_) => const Scaffold(
+                appBar: DemoAppBar(title: '/page_view/detail'),
+                body: Center(child: Text('返回上一页查看日志')),
               ),
-              const SizedBox(height: 12),
-              SizedBox(
-                height: 96,
-                child: TabBarView(
-                  controller: _tabController,
-                  children: FlPageViewScope.wrapChildren(
-                    controller: _tabController,
-                    children: [
-                      _TabChild(tag: 'Tab A', log: log),
-                      _TabChild(tag: 'Tab B', log: log),
-                    ],
-                  ),
-                ),
-              ),
-              const SizedBox(height: 12),
-              Expanded(
-                child: LifecycleLogPanel(
-                  controller: log,
-                  title: '事件日志（外层 PageView + 内层 TabBarView）',
-                ),
-              ),
-            ],
+            ),
           ),
         ),
+      ],
+      extra: Column(
+        children: [
+          DemoSegmentedTabBar(
+            controller: _tabController,
+            tabs: const ['Tab A', 'Tab B'],
+          ),
+          const SizedBox(height: 10),
+          Card(
+            child: SizedBox(
+              height: 52,
+              child: TabBarView(
+                controller: _tabController,
+                children: FlPageIndexScope.wrapChildren(
+                  controller: _tabController,
+                  // 嵌套时一路拼下去：/PageViewPage/three/tab_a。
+                  paths: const ['/tab_a', '/tab_b'],
+                  children: [
+                    _TabChild(tag: 'Tab A', log: log),
+                    _TabChild(tag: 'Tab B', log: log),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
 }
 
-/// TabBarView 的一个子页，页码由内层 `FlPageViewScope` 下发的
+/// TabBarView 的一个子页，页码由内层 `FlPageIndexScope` 下发的
 /// `TabController` 决定。
 class _TabChild extends StatefulWidget {
   const _TabChild({required this.tag, required this.log});
@@ -262,23 +301,23 @@ class _TabChildState extends State<_TabChild>
   @override
   String get logTag => widget.tag;
 
+  @override
+  Set<FlLifecycleState>? get loggedStates => visibilityStates;
+
   /// 内层 TabBarView 的子页同样要走页码判定。
   @override
-  bool get observePageView => true;
+  bool get observePageIndex => true;
 
   @override
   Widget build(BuildContext context) {
     super.build(context);
     final theme = Theme.of(context);
-    return Container(
-      alignment: Alignment.center,
-      decoration: BoxDecoration(
-        color: theme.colorScheme.surfaceContainerHighest,
-        borderRadius: BorderRadius.circular(12),
-      ),
+    return Center(
       child: Text(
-        '${widget.tag}（pageIndex = $pageIndex, depth = $pageViewDepth）',
-        style: theme.textTheme.labelLarge?.copyWith(fontFamily: 'monospace'),
+        '${widget.tag}   pageIndex $pageIndex · depth $pageScopeDepth',
+        style: theme.textTheme.bodyMedium?.copyWith(
+          color: theme.colorScheme.onSurfaceVariant,
+        ),
       ),
     );
   }

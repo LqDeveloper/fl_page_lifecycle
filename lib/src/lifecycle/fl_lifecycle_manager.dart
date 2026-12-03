@@ -33,16 +33,23 @@ class FlLifecycleManager extends WidgetsBindingObserver {
   /// paused 时置 true，resumed 时消费后置 false。
   bool _isFromAppPause = false;
 
-  /// 标记是否已经发送过初始前台事件（冷启动时首次 resumed）
+  /// 标记 App 是否已经处于过前台（首次 resumed 已经发生）
   ///
-  /// 用于区分冷启动的首次 resumed 和后续 inactive→resumed 短暂中断。
-  /// listen() 时若 app 已处于 resumed 状态，也会将此置为 true。
+  /// 用于区分「订阅之后才到来的首次 resumed」和后续 inactive→resumed 短暂中断。
+  /// listen() 时若 app 已处于 resumed 状态，直接置为 true 且**不发事件**。
   ///
-  /// **一旦置位就不再复位**，[cancel] 也不复位——补发只该在整个进程的冷启动发生
-  /// 一次；`cancel` → `listen` 之后再补发一次，对一直在听的订阅者就是个假事件。
+  /// **一旦置位就不再复位**，[cancel] 也不复位——`cancel` → `listen` 之后若再发
+  /// 一次 true，对一直在听的订阅者就是个假事件。
   bool _hasEverSentForeground = false;
 
-  /// 当前是否处于前台（同步读取，不依赖 stream）
+  /// 当前是否处于前台（同步读取，不依赖 stream）。
+  ///
+  /// 读的是 `WidgetsBinding.instance.lifecycleState`。**引擎还没上报过状态时它是
+  /// null，这里返回 false**——「不确定」按「不在前台」处理。会遇到 null 的场合：
+  ///
+  /// - widget 测试：测试绑定不会自动上报，依赖本值的代码要先调
+  ///   `tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed)`；
+  /// - 平台尚未上报首个状态的启动初期（是否存在这个窗口取决于平台）。
   bool get isForeground =>
       WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
 
@@ -55,35 +62,71 @@ class FlLifecycleManager extends WidgetsBindingObserver {
   /// 基于 _isFromAppPause 判断，过滤掉 inactive→resumed 的 transient 状态。
   /// 仅当 paused→resumed 完整经过时发送 true。
   ///
-  /// ## 冷启动的那一次 true 只有首个订阅者收得到
+  /// ## 订阅时已在前台，不会收到初始的 true
   ///
-  /// [listen] 时若 App 已处于 resumed，会补发一次 `true`（见 [listen]），
-  /// 但控制它的 `_hasEverSentForeground` 是**全局**标志位：整个进程只补发一次
-  /// （[cancel] 也不会复位它），之后创建的页面**永远等不到**这个初始事件。
+  /// 这条流只报告**变化**：订阅时 App 已处于 resumed 的，不补发任何事件；
+  /// 只有订阅早于 App 的首次 resumed 时，那一次 resumed 才会发出 `true`。
   ///
   /// 因此不要用「收到过 foreground」来判断当前在不在前台——那是个事件流，
   /// 不是状态。要判断状态请直接读 [isForeground]，它同步读
   /// `WidgetsBinding.instance.lifecycleState`，任何时机都可用，
   /// 也不依赖有没有订阅过。
-  Stream<bool> get stream {
-    listen();
-    return _streamController.stream;
-  }
+  ///
+  /// ## 读它没有副作用
+  ///
+  /// 只读这个 getter 不会做任何事；**真正订阅**（`.listen(...)`）时才向
+  /// `WidgetsBinding` 注册观察者（见 [listen]）。所以在 `runApp` 之前读它不会抛
+  /// 异常，在 [cancel] 之后读一下属性也不会把转发悄悄恢复。
+  Stream<bool> get stream => _foregroundStream;
+
+  late final Stream<bool> _foregroundStream = _attachOnListen(
+    _streamController.stream,
+  );
 
   /// 原始 [AppLifecycleState] 的广播源。**从不关闭**，见 [cancel]。
   final StreamController<AppLifecycleState> _lifecycleController =
       StreamController<AppLifecycleState>.broadcast();
 
   /// 原始 AppLifecycleState 流（不过滤，透传所有状态）
-  Stream<AppLifecycleState> get lifecycle {
-    listen();
-    return _lifecycleController.stream;
-  }
+  ///
+  /// 与 [stream] 一样，读它没有副作用，真正订阅时才开始转发。
+  Stream<AppLifecycleState> get lifecycle => _lifecycleStream;
+
+  late final Stream<AppLifecycleState> _lifecycleStream = _attachOnListen(
+    _lifecycleController.stream,
+  );
+
+  /// 包一层：**每一次**新的订阅都先确保已经在转发，再接到底层广播流上。
+  ///
+  /// 不用 `StreamController.broadcast(onListen: ...)`：它只在订阅者从 0 变 1 时
+  /// 回调。[cancel] 之后若还有旧订阅者，新的订阅就不会触发它，转发也就不会恢复——
+  /// 而「cancel 之后有新订阅即恢复」是有意保留的语义，见 [cancel]。
+  ///
+  /// 转发用 `addSync`：底层广播流本身已经是异步投递，这里再异步一次会让事件
+  /// 比原来晚一个微任务。
+  Stream<T> _attachOnListen<T>(Stream<T> source) =>
+      Stream<T>.multi((controller) {
+        listen();
+        final subscription = source.listen(
+          controller.addSync,
+          onError: controller.addErrorSync,
+          onDone: controller.closeSync,
+        );
+        controller
+          ..onPause = subscription.pause
+          ..onResume = subscription.resume
+          ..onCancel = subscription.cancel;
+      }, isBroadcast: true);
 
   /// 开始把系统生命周期事件转发到两条流上。幂等，重复调用是空操作。
   ///
-  /// 由 [stream] / [lifecycle] 两个 getter 自动调用，通常无需手动调。
-  /// [cancel] 之后可再次调用恢复转发，**已有的订阅者会继续收到事件**。
+  /// **仅供测试使用**（`@visibleForTesting`）。业务代码永远不需要调它：订阅
+  /// [stream] / [lifecycle] 时会自动调用（只读 getter 不会），而它唯一的手动
+  /// 用途是在测试里 [cancel] 之后、没有新订阅时让已有订阅者恢复接收事件。
+  ///
+  /// 需要 `WidgetsBinding` 已初始化；在 `runApp` / `ensureInitialized` 之前订阅
+  /// 会在订阅那一刻抛出 binding 未初始化的错误。
+  @visibleForTesting
   void listen() {
     if (_hasListen) {
       return;
@@ -91,17 +134,19 @@ class FlLifecycleManager extends WidgetsBindingObserver {
     _hasListen = true;
     WidgetsBinding.instance.addObserver(this);
 
-    // 冷启动时，Flutter 引擎可能已在 listen() 之前发出了 resumed 事件。
-    // 通过 scheduleMicrotask 让 subscriber 有机会先 attach 到 stream，
-    // 然后补发一个 foreground=true 事件。
-    if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
-        !_hasEverSentForeground) {
+    // 订阅时 App 已在前台：只记下「前台事件已经发生过」，不补发。补发会被晚到的
+    // 首个订阅者当成一次真正的回到前台，而这次订阅可能发生在启动很久之后。
+    // 尚未 resumed 就订阅的（真正的冷启动）仍由 _notifyObserver 的首次 resumed 发出。
+    if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
       _hasEverSentForeground = true;
-      scheduleMicrotask(() => _emitForeground(true));
     }
   }
 
   /// 停止转发系统生命周期事件，并复位内部的前后台判定状态。
+  ///
+  /// **仅供测试使用**（`@visibleForTesting`），用于在 `tearDown` 里把这个进程级
+  /// 单例交还为安静状态，避免状态串到下一个用例。业务代码里调用会被 analyzer
+  /// 报出——这是全局开关，在页面里误调会让**所有页面**的 App 生命周期回调失效。
   ///
   /// 幂等，且**不关闭两条流**：已有订阅者不会失效，再次 [listen] 即恢复转发。
   /// 这是有意的——底层的 `broadcast` controller 只持有订阅者列表，关掉它换不来
@@ -109,7 +154,13 @@ class FlLifecycleManager extends WidgetsBindingObserver {
   /// 释放），却会让**所有存活页面**的 App 生命周期回调静默失效：这是个全局单例，
   /// 一处调用就影响全部订阅者。
   ///
-  /// 页面级的订阅释放不需要也不应该调用本方法。
+  /// **新的订阅会恢复转发**：[cancel] 之后，任何一次新的 `.listen(...)`
+  /// （包括某个页面打开 `observeAppLifecycle` 后挂载）都会调用 [listen]。这是
+  /// 有意的：在页面里误调了本方法时，下一个页面挂载就能自愈，而不是让全部页面
+  /// 永久失效。只读 getter、不订阅，则不会恢复。
+  ///
+  /// 页面级的订阅释放由各 mixin 在 `dispose` 里自动完成，不需要本方法。
+  @visibleForTesting
   void cancel() {
     if (!_hasListen) {
       return;
@@ -117,10 +168,10 @@ class FlLifecycleManager extends WidgetsBindingObserver {
     _hasListen = false;
     _isFromAppPause = false;
     // **不**复位 _hasEverSentForeground：两条流不再关闭（见上），已有订阅者仍然
-    // 在听。复位会让下一次 [listen] 满足「resumed 且没发过初始事件」的条件，
-    // 给它们补发一次 App 从未离开过的 foreground=true——宿主在 onAppForeground
+    // 在听。复位会让之后的一次 inactive → resumed 被当成「首次 resumed」，
+    // 给它们发一次 App 从未离开过的 foreground=true——宿主在 onAppForeground
     // 里刷新列表 / 重校验登录态 / 恢复轮询就会被无故触发一次。
-    // 那次补发只该在冷启动发生一次，语义见 [_hasEverSentForeground]。
+    // 语义见 [_hasEverSentForeground]。
     WidgetsBinding.instance.removeObserver(this);
   }
 
@@ -196,8 +247,7 @@ class FlLifecycleManager extends WidgetsBindingObserver {
           _hasEverSentForeground = true;
           _emitForeground(true);
         } else if (!_hasEverSentForeground) {
-          // 冷启动首次 resumed（或 cancel→listen 后的首次 resumed），
-          // 订阅者尚未收到初始 foreground 事件，补发。
+          // 订阅早于 App 的首次 resumed（真正的冷启动）：这是第一次进入前台。
           _hasEverSentForeground = true;
           _emitForeground(true);
         }

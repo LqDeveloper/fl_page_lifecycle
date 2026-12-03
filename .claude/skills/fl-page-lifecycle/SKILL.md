@@ -1,247 +1,382 @@
 ---
 name: fl-page-lifecycle
 description: >-
-  用 fl_page_lifecycle 这个 Flutter 库给页面接上 Android 式生命周期（onPageStart / onPageResume /
-  onPagePause / onPageStop），并按业务场景落地：页面被覆盖或离开时暂停视频与轮询、埋点曝光与页面停留时长、
-  TabBarView / PageView 子页切换时启停任务、App 前后台回来刷新数据、页面间事件总线。包含入口选型决策
-  （FlPageLifecycleMixin / FlPageViewScope / FlPageLifecycleView / FlPageControllerMixin）、
-  必须注册 FlRouteObserver 的前置条件、事件时序与配对不变式，以及一份源码级避坑清单。
-  Use this skill whenever the user is working on Flutter page visibility or page lifecycle and mentions any of:
-  fl_page_lifecycle、FlPageLifecycleMixin、FlRouteObserver、onPageResume / onPagePause、页面生命周期、
-  页面可见性、页面曝光、页面停留时长、埋点、"离开页面时暂停视频"、"回到页面继续播放"、"页面被 dialog 挡住"、
-  "切到后台停止轮询"、"TabBarView 切换时才加载"、"PageView 子页什么时候可见"、RouteAware、
-  ModalRoute.isCurrent、WidgetsBindingObserver、visibility_detector 选型对比。
-  即使用户没说库名、只描述了"我想在页面不可见时停掉定时器/视频/动画/播放器"这类需求，也要用这个 skill——
-  手写 RouteAware + isCurrent 的方案在 dialog 覆盖和 pushAndRemoveUntil 场景下必然出错，这个库正是为此存在。
-  不适用于：判断 widget 是否滚动进视口（那是 visibility_detector）、纯 App 前后台监听（Flutter 自带
-  WidgetsBindingObserver 就够）、以及给这个库本身做代码审计或发版（另有 skill）。
+  Flutter 页面可见性与 App 前后台生命周期（fl_page_lifecycle，最低 0.0.6）。需求是「页面可见/不可见时做某事」或
+  「App 切前后台时做某事」就用，即使没提库名：离开暂停/回来恢复视频、轮询、动画，返回刷新列表，曝光与停留时长埋点，
+  PageView/TabBarView/IndexedStack 子页懒加载，过滤来电与通知栏下拉，监听路由 push/pop/replace/remove 与 dialog、bottom sheet 的弹出关闭（可只听普通页面或只听弹层），全 App 页面切换（路由、tab）统一上报，页面 / dialog / bottom sheet / tab 子页的停留时长统计与统一上报，按隐私授权或远程配置开关页面跟踪。手写 RouteAware / isCurrent /
+  didChangeAppLifecycleState 必错。此包不在训练数据里，API 名必须查表。只用于页面级（路由页与页码容器子页）：给按钮、卡片、列表项这类普通 Widget 加回调时要先警告；不用于 widget 滚入视口（visibility_detector）。
 ---
 
-# fl_page_lifecycle 接入指导
+# fl_page_lifecycle 接入（最低 0.0.6）
 
-这个库回答的是**导航层面**的问题：「用户此刻是不是在这个页面上」。它不回答几何问题（widget 有没有滚进视口，那是 `visibility_detector`）。
+新包，不在训练数据里。`PageLifecycleMixin`、`onPageShow`/`onPageHide`、`pauseOnOverlay:` 都是编造的，真名一律 `Fl` 开头，签名以第 7 节为准。
 
-手写这套判断为什么会错——这决定了你该怎么用它：
+## 0. 先查版本
 
-- **dialog 盖住页面时，页面仍然可见**，只该 `pause` 不该 `stop`。而 `ModalRoute.isCurrent` 此时返回 `false`，分不出这两种情况。所以**永远别用 `isCurrent` 判断可见性**。
-- `pushAndRemoveUntil` 会给一个「仍被别的路由盖着」的路由发 `didPop`，朴素的 `RouteAware` 会给没人看得见的页面发 `start`。
-- iOS 侧滑返回中途松手，离场动画播了但没走完，页面并没有离开。
-- 页面在 `pause` 状态下被 `dispose`，你等的那个 `resume` 永远不会来——资源就泄漏在那儿。
-
-库把这些账算过一遍，给出**配对且幂等**的回调：每个 `start` 必有 `stop`，每个 `pause` 必有 `resume` 或 `stop`，缺的那一半在 `dispose` 时补发。所以**成对写代码就是安全的**：`onPageResume` 里起的东西，在 `onPagePause` 里停掉，不用再操心页面是怎么走的。
-
-## 接入前必做两件事
-
-### 1. 加依赖
-
-```yaml
-dependencies:
-  fl_page_lifecycle: ^0.0.1
+```bash
+grep -A8 '^  fl_page_lifecycle:' pubspec.lock | grep version
 ```
 
-环境要求：Dart SDK `^3.11.5`、Flutter `>=3.41.9`。纯 Dart 实现，无平台通道，全平台可用。
+查的是 `pubspec.lock`，pub、git、path 三种依赖都会在里面记下版本号。
 
-### 2. 注册 `FlRouteObserver`（最常见的接入失败原因）
+- **0.0.6 或更高** → 继续。更高的版本里本文没写到的新 API 不要猜，以已安装的源码为准。
+- **低于 0.0.6** → 停下告诉用户版本太旧、需要升级到 0.0.6 及以上，别按本文写代码。
+- **没有输出** → 没装，或还没 `flutter pub get`。停下问用户，别自己装依赖。要装：`flutter pub add fl_page_lifecycle`（约束 `^0.0.6`），或在 `pubspec.yaml` 里写 git / path 依赖。
+- **用户不装** → 用原生方案并说明局限，见 `pitfalls.md` 末尾。
+
+版本够了、第 7 节的名字却报「未定义」（git / path 依赖的源码可能与版本号不同步）→ `python3 scripts/check_gate.py`，照它的输出办。
+
+本库答的是「用户此刻在不在这个页面上」。回调**成对且幂等**：start↔stop、pause↔resume/stop，缺的那半在 `dispose` 补发。
+
+## 1. 注册观察者
 
 ```dart
-MaterialApp(
-  navigatorObservers: [FlRouteObserver.instance], // ← 少了这行，四个可见性事件全不触发
-  home: const HomePage(),
-)
+MaterialApp(navigatorObservers: [FlRouteObserver()])            // 根：单例
+ShellRoute(observers: [FlRouteObserverProxy()])                  // 每个嵌套 Navigator 各 new 一个
 ```
 
-不注册**不会抛异常**，只是 `onPageStart` / `onPageResume` / `onPagePause` / `onPageStop` 静默失效（debug 下会 `debugPrint` 一次提示）。所以每次接入完，先确认这行在。
+同一实例挂两个 `Navigator` 会断言失败。不注册不报错，只是可见性回调不来（动画回调照常）。先读项目路由配置再决定加在哪。其他框架写法见 `sc-route.md` §9。
 
-关键细节：
+## 2. 选入口
 
-- **嵌套 `Navigator` 要各自注册一次**，复用同一个 `FlRouteObserver.instance` 即可。用了 `Navigator` 做 tab 内独立栈、或用 go_router / auto_route 的 shell route 时，特别容易漏掉里层。
-- 用 `go_router` / `auto_route` 时注册在路由配置的 `observers` 上，写法各不相同——不确定就先读用户的路由配置文件，再决定加在哪里。
-- 转场动画那四个回调**不依赖注册**，它们直接监听 `ModalRoute.animation`。所以「动画回调有、可见性回调没有」这个症状 = 没注册。
+### 先判断是不是页面
 
-## 选哪个入口
+**本库是页面级的，不是 Widget 级的。** 事件来自路由栈与页码容器，回答的是「用户此刻在不在这个页面上」。动手之前先看要接入的那个类属于哪一种：
 
-先看页面长什么样，再选入口。不要默认全都用 `FlPageLifecycleMixin`。
-
-| 页面形态 | 用 | 关键点 |
+| 它是 | 算不算页面 | 怎么办 |
 |---|---|---|
-| 普通路由页（`StatefulWidget`） | `FlPageLifecycleMixin` | 默认选择，什么都不用初始化 |
-| `PageView` / `TabBarView` 的子页 | `FlPageViewScope` 包裹 + 子页 `observePageView => true` | 两者缺一不可，见下 |
-| `StatelessWidget`，或不想再加 mixin，或只想观测某个子树 | `FlPageLifecycleView` | 回调式，`child` 原样返回，不加布局节点 |
-| 逻辑在 Controller / ViewModel 里 | `FlPageControllerMixin` + 页面转发 | **它自己不订阅任何东西**，见下 |
-| 只要 App 前后台 | `FlAppLifecycleMixin` | 无开关，`initState` 就订阅 |
-| 只要转场动画 | `FlAnimationLifecycleMixin` | — |
-| 只要裸路由事件 | `FlPageRouteMixin` | 回调叫 `onRouteStart/Resume/Pause/Stop`，不是 `onPage*` |
+| 路由页：出现在路由表 / `GoRoute` / `GetPage` / `MaterialPageRoute(builder:)` 里，或被 `Navigator.push` | 是 | 正常接入 |
+| `PageView` / `TabBarView` / `IndexedStack` 的子页 | 是（子页面） | 正常接入，按第 6 节两步都做 |
+| 页面里的一个普通 Widget：按钮、卡片、列表项、轮播、播放器控件、表单的一段…… | **不是** | **先警告用户，不要直接加** |
 
-**这些入口不能叠加。** 后四个和 `FlPageLifecycleMixin` 订阅的是同一批源，而且成员名会撞（`isCurrent`、`routeName`、`appLifecycleChanged`、`routePageStart` 等）。叠加的后果不只是收到两遍事件——最后混入的那个 mixin 的实现被调用两次，另一个状态机根本不跑。**选一个**。
+判不出来就读它在哪被使用：搜这个类名的构造调用，看它是被路由 / 页码容器当成一页，还是被别的 Widget 当成一块子树。
 
-## 最常用的写法
+**不是页面时，先把下面这段意思告诉用户，再等他决定**：
 
-```dart
-class _DetailPageState extends State<DetailPage> with FlPageLifecycleMixin {
-  Timer? _poll;
+> 这个库是页面级的。把它挂在 `<类名>` 这样的普通 Widget 上，收到的事件只跟着**所在页面**的路由走：这个 Widget 自己滚出屏幕、被兄弟节点盖住、被条件渲染隐藏时都不会收到 pause / stop（被移出树时才补发）。它拿到的不是自己的可见性，每个实例还要多一次路由订阅。
 
-  @override
-  void onPageResume() {
-    // 页面可见且可交互：起播、起轮询、起动画
-    _poll = Timer.periodic(const Duration(seconds: 5), (_) => _refresh());
-  }
+然后给出对症的做法：
 
-  @override
-  void onPagePause() {
-    // 被覆盖 / 正在离开 / 切后台：一定要在这里成对停掉
-    _poll?.cancel();
-    _poll = null;
-  }
+- 想在「离开页面 / 回到页面」时让这个 Widget 做事 → 生命周期放在**承载它的页面**上，由页面通过回调或 controller 去驱动它。
+- 想知道「这个 Widget 有没有滚入视口 / 露出多少」→ 用 `visibility_detector`，本库不做这件事。
+- 只关心 App 前后台 → `FlAppLifecycleMixin` 可以挂在任何 Widget 上，这一条不受限制。
 
-  @override
-  Widget build(BuildContext context) => const Scaffold(body: Text('Detail'));
-}
+用户听完仍然坚持要加，可以加，但在交代改动时写明这是 Widget 级的用法以及上面的限制。**`FlPageLifecycleView` 同理**：它是给「页面是 `StatelessWidget`、或 `State` 不便再混入」准备的，应包在页面的根上，不要包在列表项或页面内部的某一小块上。
+
+改完后跑一次机械检查，出现「不像一个页面」的 ⚠️ 要原样转告用户（它只是提醒：路由注册写在扫描范围之外时会误报）：
+
+```bash
+python3 scripts/verify_api_names.py --only-diagnose <改动目录>
 ```
 
-两个开关（重写成 getter，**必须整个生命周期恒定**，debug 有 assert 拦）：
+### 选哪个入口
 
-| Getter | 默认 | 什么时候开 |
-|---|---|---|
-| `observePageView` | `false` | 这个页面是 `PageView` / `TabBarView` 的子页 |
-| `observeAppLifecycle` | `false` | 需要 `onAppForeground` / `onAppBackground` 等五个 App 级事件。每个实例多两条全局流订阅，所以按需开 |
-
-判断状态用这几个 getter，随时可读、不需要订阅：
-
-| 想知道 | 读 | 别读 |
-|---|---|---|
-| 页面可见吗 | `isPageAppeared` | ~~`isCurrent`~~（dialog 一盖就 false） |
-| 页面可交互吗 | `isPageResumed` | — |
-| App 在前台吗 | `isForeground` | — |
-| 是不是栈顶（真的想知道栈顶时才用） | `isCurrent` | — |
-
-## 最关键的一个判断：`resume/pause` 还是 `start/stop`
-
-这是接入时唯一真正需要动脑的地方，也是最容易埋 bug 的地方。两对回调的区别只有一处：**dialog / bottomSheet / popupMenu 盖上来时，只发 `pause`，不发 `stop`。**
-
-于是判断标准就一句话：**弹窗盖住页面时，这件事该不该继续？**
-
-| 弹窗期间…… | 用 | 典型场景 |
-|---|---|---|
-| **该停** | `onPageResume` / `onPagePause` | 视频/音频播放、动画、相机预览、地图定位、耗电的传感器 |
-| **该继续** | `onPageStart` / `onPageStop` | 列表轮询、WebSocket、页面曝光埋点与停留时长、倒计时 |
-
-理由：弹窗弹出来时用户**还在这个页面上**。视频该停（不然弹窗上盖着声音在响），但订单列表的轮询不该停（用户开了个筛选面板，回来当然希望数据是新的），停留时长也不该在这时候结算（他没离开）。
-
-**别不假思索地一律用 `resume/pause`**——轮询用 `resume/pause` 的直接后果就是「一弹筛选面板刷新就断了」这类线上问题。用户的描述里往往已经写明了期望（「弹 bottomSheet 出来轮询就停了，其实用户还在这个页面上」= 要 `start/stop`），**照他说的选**。
-
-拿不准就问自己：这件事的成本是「用户听得见/看得见」的，还是「后台默默花点流量」的？前者用 `resume/pause`，后者用 `start/stop`。
-
-两对都要也可以（比如埋点用 `start/stop`、播放器用 `resume/pause`），它们是独立的两层，互不影响。
-
-## 事件时序
-
-写代码前先对一遍时序，选错回调比选错入口更难查。
-
-```
-push 进来        onPageInit → onPageContextReady → onPagePostFrame
-                 → onPageStart → onPageResume → onPageEnterAnimationEnd
-
-被路由覆盖        onPagePause → onPageStop   ...   onPageStart → onPageResume
-被 dialog 覆盖    onPagePause                ...   onPageResume        （不 stop）
-
-自己被 pop       onPageLeaveAnimationStart → onPagePause → onPageStop
-                 → onPageLeaveAnimationEnd → onPageDispose
-
-iOS 侧滑中途放弃  onPageLeaveAnimationStart → onPageEnterAnimationStart
-                 → onPageEnterAnimationEnd            （不 pause，不 stop）
-```
-
-几条落地时会用到的：
-
-- `onPagePostFrame` 一定在第一个 `onPageStart` 之前，所以可以在它里面量 `RenderObject` 尺寸，`onPageStart` 里直接用。
-- 首页（`home`）没有转场，两个入场动画事件都不发。
-- `onPageEnterAnimationStart` **首次进入通常不发**（监听器在 `onPageContextReady` 时才绑上，那时入场动画已经开始了）。想表达「页面正在出现」用 `onPageContextReady`。
-- `onPageLeaveAnimationStart` **不代表页面会离开**（iOS 侧滑放弃就会反转）。不可逆的收尾放 `onPageLeaveAnimationEnd` 或 `onPageDispose`。
-- `onPageDispose` 永远是最后一个事件。此时 `routeName` 已经是 `null`了，要用路由信息就在 `onPageStop` 里读。
-- 重写 `onLifecycleStateChanged` 必须调 `super`；重写 `appLifecycleChanged` **也必须调 `super`**（它是三个原始 App 事件的分发器，漏了 `super` 会静默失效）。
-
-## 按场景落地
-
-**先读 `references/recipes.md`**，里面是可直接改造的完整代码：视频播放器启停、页面曝光与停留时长埋点、轮询/WebSocket、TabBarView 懒加载、切后台回来刷新数据、页面间事件总线、Controller/ViewModel 转发。
-
-场景到入口的对应关系：
-
-| 需求 | 落点 |
+| 页面形态 | 用 |
 |---|---|
-| 离开/被盖住时暂停视频、回来继续 | `onPageResume` / `onPagePause` |
-| 页面曝光埋点（PV） | `onPageStart`；用 `onPageStop` 配对算停留时长 |
-| 轮询、WebSocket | `onPageStart` / `onPageStop`（弹窗期间要继续）；另开 `observeAppLifecycle` 挡住切后台 |
-| 动画、相机预览、地图定位 | `onPageResume` / `onPagePause` |
-| Tab 划到才加载 | `FlPageViewScope.wrapChildren` + 子页 `observePageView => true` + `onPageStart` |
-| 从别的 App 回来刷新过期数据 | `observeAppLifecycle => true` + `onAppForeground` |
-| 两个没有共同父级的页面通信 | `FlStateEventBusMixin` 的 `observeEvent<T>` / `dispatchEvent<T>` |
+| 普通路由页 | `FlPageLifecycleMixin`（默认） |
+| `PageView`/`TabBarView`/`IndexedStack` 子页 | 容器 `FlPageIndexScope.wrapChildren` + 子页 `observePageIndex => true`，缺一不可 |
+| 页面是 `StatelessWidget`，或 `State` 不便再混入 | `FlPageLifecycleView`，包在**页面的根**上 |
+| 逻辑在 Controller/ViewModel | `FlPageControllerMixin` + 页面手动转发 |
+| 在一个地方监听全 App 的页面切换（路由 + tab，统一上报） | `FlPageTracker.instance.events`，页面侧不用混任何东西，见 `sc-arch.md` §18 |
+| 统计页面、dialog / bottom sheet、tab 子页各停留了多久（统一上报） | `FlPageTracker.instance.on<FlPageStayEvent>()`，页面侧不用混任何东西，见 `sc-arch.md` §20 |
+| 运行中打开 / 关闭全局页面跟踪（隐私授权、远程配置） | `FlPageTracker.instance.changeEventsEnabled` / `stayEventsEnabled`，两族各一个开关、互相独立；页面自己的生命周期回调不受影响，见 `sc-arch.md` §20 |
+| 监听路由 push / pop / replace / remove，dialog、bottom sheet 的弹出与关闭 | `FlPageTracker.instance.on<FlRouteChangeEvent>()`；只要普通页面用 `on<FlPageRouteChangeEvent>()`，只要弹层用 `on<FlPopupRouteChangeEvent>()`，见下面第 6.5 节与 `sc-route.md` §19 |
+| 只要前后台 / 转场动画 / 路由事件 | `FlAppLifecycleMixin` / `FlAnimationLifecycleMixin` / `FlPageRouteMixin`（回调叫 `onRoute*`） |
 
-## PageView / TabBarView 子页：两步都要做
+库里的入口 mixin **不能叠加**（`FlStateEventBusMixin` 除外）。复用逻辑叠自己的：`mixin M<T extends StatefulWidget> on State<T>, FlPageLifecycleMixin<T>`。
 
-`PageView` 的子页全都被 build 且保活，路由事件说明不了哪个在屏上。所以要换成按页码驱动：
+## 3. resume/pause 还是 start/stop
+
+唯一差别：弹窗（`PopupRoute` 或 `opaque: false` 路由）盖上来**只发 pause，不发 stop**。问一句「弹窗期间这件事该不该继续」：
+
+| 弹窗期间 | 用 | 场景 |
+|---|---|---|
+| 该停 | `onPageResume` / `onPagePause` | 视频音频、动画、相机、传感器 |
+| 该继续 | `onPageStart` / `onPageStop` | 轮询、WebSocket、曝光与停留时长、倒计时 |
+
+两对可同时用。
+
+只是要把停留时长**统一上报**，不必在每个页面里自己记时间：`FlPageTracker.instance.on<FlPageStayEvent>()` 已经量好了（弹层、tab 子页也有），见 `sc-arch.md` §20。
+
+## 4. 写法
 
 ```dart
-PageView(
-  controller: _controller,
-  children: FlPageViewScope.wrapChildren(   // 第 1 步：注入页码
-    controller: _controller,
-    children: const [FeedTab(), ProfileTab()],
-  ),
-)
-```
-
-```dart
-class _FeedTabState extends State<FeedTab> with FlPageLifecycleMixin {
+class _S extends State<Page> with FlPageLifecycleMixin {
   @override
-  bool get observePageView => true;   // 第 2 步：否则这个 tab 在首帧就 start 了
+  void onPageResume() => _player.play();
+  @override
+  void onPagePause() => _player.pause();
 }
 ```
 
-- 只包不开开关 → 子页在首帧全部 `start`，等于没做懒加载。
-- 只开开关不包 → 拿不到页码，可见性永远不变。
-- `controller` 只接受 `PageController` 或 `TabController`，别的类型 debug 下 assert。构造函数**不是 `const`**（带 assert），写 `const FlPageViewScope(...)` 编译不过。
-- `PageView.builder` 用 `FlPageViewScope.wrapItemBuilder`。
-- 作用域可嵌套：子页可见的条件是**每一层祖先作用域也都在自己宿主的当前页**。外层划走，内层当前 tab 也会 stop。
+- 开关（getter，**取值必须恒定**）：`observePageIndex`（页码容器子页）、`observeAppLifecycle`（要 App 事件），默认都 `false`。
+- 状态：可见 `isPageAppeared`（别用 `isCurrent`）、可交互 `isPageResumed`、前台 `isForeground`。
+- 主 mixin 上重写 `onLifecycleStateChanged` / `appLifecycleChanged` 必须调 `super`（`FlAppLifecycleMixin` 的 `appLifecycleChanged` 不用：它的 `onAppResume` 等不经过它）。
+- `onPageInit` / `onPageContextReady` 在构建期，别 `setState`。
+- `onPageDispose` 里 `routeName` 已为 null，要用在 `onPageStop` 读。
+- Widget 被移出树（条件渲染、不保活的翻页子页被翻走）时，会在 `deactivate` 里补发一对 `onPagePause` / `onPageStop`：`routeName` 可读、`context` 可查依赖、`setState` 不会抛（只赋值不重建）。带 `GlobalKey` 换父节点会收到 pause / stop / start / resume。
 
-## 避坑清单
+## 5. 时序
 
-接入完照着过一遍，这些都是源码级的事实。完整版和原因见 `references/pitfalls.md`。
-
-- [ ] `FlRouteObserver.instance` 注册了，**每个嵌套 `Navigator` 也注册了**
-- [ ] 判可见性用 `isPageAppeared`，没有用 `isCurrent`
-- [ ] `onPageResume` 里起的资源，在 `onPagePause` 里成对停掉了
-- [ ] 没有叠加 `FlPageRouteMixin` / `FlAnimationLifecycleMixin` / `FlAppLifecycleMixin` 到 `FlPageLifecycleMixin` 上
-- [ ] `observePageView` / `observeAppLifecycle` 返回的是常量，没有跟着 state 变
-- [ ] 重写了 `onLifecycleStateChanged` 或 `appLifecycleChanged` 的地方都调了 `super`
-- [ ] `observeEvent<T>` 只在 `initState` 里调一次（写进 `build` 或 `onPageResume` 会随重建线性增长；重复注册会被静默忽略 + debug assert）
-- [ ] 没有在 `dispose` / 页面级清理里调 `FlGlobalEventBus.destroy()` 或 `FlLifecycleManager.cancel()`——这两个是**全局**的，会连坐所有活着的页面
-- [ ] 用 `FlPageControllerMixin` 时，页面确实把事件转发进去了（它自己不订阅任何东西），且 `onPageContextReady` 的签名是 `(BuildContext? context)`——**和页面 mixin 上的同名回调签名不同**
-- [ ] 事件总线是全局广播，`stop` 状态的页面照样收得到；后台页面不该反应就用 `isPageAppeared` 卡一下
-- [ ] `scripts/verify_api_names.py` 跑过且没有编造的标识符
-
-## 需要精确签名时
-
-`references/api.md` 是完整 API 速查：18 个 `FlLifecycleState` 枚举值及顺序、每个 mixin 的 `mixin ... on ...` 声明与全部回调签名、`FlPageViewScope` 全部静态方法、三个 typedef、事件总线与 `FlLifecycleManager` 的公开面、以及所有 assert 的原文。**写代码前如果对某个名字或参数不确定，去查它，不要凭印象拼**。
-
-这条要特别当心：这个库**不在公开 pub.dev 上**，所以你对它没有任何训练先验，「凭印象」写出来的名字大概率是编造的。实测最常见的四类编造是 `PageLifecycleMixin`（漏了 `Fl` 前缀）、`onPageShow` / `onPageHide`、`onPageVisible` / `onPageInvisible`、以及 `pauseOnOverlay:` / `pauseOnAppBackground:` 这种并不存在的构造参数。真名全部以 `Fl` 开头，回调是 `onPageStart` / `onPageResume` / `onPagePause` / `onPageStop`。库里还有几处同名不同参的回调（比如上面那条 `onPageContextReady`），拼错了编译不过或者静默不触发。
-
-## 交付前自检
-
-改完代码跑一遍，别只交代码。
-
-**先跑脚本查编造的 API 名**——它只要 Python，不需要能跑起来的 Flutter 环境，所以在任何情况下都跑得动：
-
-```bash
-python3 scripts/verify_api_names.py <改动涉及的目录，如 lib/pages/>
+```
+push 进来      Init → ContextReady → PostFrame → Start → Resume → EnterAnimationEnd
+被路由覆盖     Pause → Stop  …  Start → Resume
+被弹窗覆盖     Pause         …  Resume
+自己 pop       LeaveAnimationStart → Pause → Stop → LeaveAnimationEnd → Dispose
+iOS 侧滑      开始拖动 EnterAnimationStart；放弃 → EnterAnimationEnd（无 pause/stop）；松手返回 → 同「自己 pop」
 ```
 
-一次把整个目录（或全部改动文件）传进去，别只传单个文件——项目自己的类常常声明在别处，只扫一个文件会误报。脚本只校验**名字是否存在**，不校验用法对不对；参数顺序、类型、有没有漏 `super` 仍然要靠 `flutter analyze`。
+`EnterAnimationStart` 首次进入不保证发（根 Navigator 的普通页面会在 ContextReady 之后发，dialog / 嵌套 Navigator 不发），别依赖它；`EnterAnimationEnd` 可能触发两次（侧滑放弃），须幂等；侧滑开始拖动发的是 `EnterAnimationStart` 不是 `LeaveAnimationStart`，后者在松手确定返回时才发；不可逆操作放 `LeaveAnimationEnd` / `Dispose`。
 
-```bash
-flutter analyze          # 期望 0 error 0 warning
-flutter test             # 如果项目有测试
+## 6. 页码容器
+
+```dart
+PageView(controller: c, children: FlPageIndexScope.wrapChildren(controller: c, children: pages))
+// 子页
+@override
+bool get observePageIndex => true;
 ```
 
-跑不了 Flutter 环境时（没装、或在纯分析场景里），至少要把脚本跑过，并明确告诉用户 `flutter analyze` 没跑，需要他本地补一次——不要让人以为已经验证过了。
+- `controller`：`PageController` / `TabController` / `ValueListenable<int>`（`IndexedStack` 用同一个 `ValueNotifier<int>` 驱动 index 和 Scope）。构造函数非 const。自己实现 `ValueListenable<int>` 时，`removeListener` 在它自己销毁之后也要能安全调用（Scope 可能晚于它释放）；抛了异常库会兜住上报，但别依赖这一点。
+- **嵌套时每层都要包**，漏包不报错（`IndexedStack` 连提示都没有）。
+- 滚动容器**停稳才提交**：`animateToPage` 掠过的页不发事件，`jumpToPage` 与 `ValueListenable` 当场提交。
+- 子页的 path（标识）与名字（别名），都可选：`wrapChildren(paths: [...], names: [...])` / `wrapItemBuilder(pathBuilder: ..., nameBuilder: ...)`。path 不给时用名字当这一段，名字不给时是 `容器类型_页码`。规则见第 6.6 节。
 
-然后向用户交代三件事：**改了哪些文件**、**每个生命周期回调里放了什么**、以及**上面避坑清单里哪几条是这次特意处理过的**（尤其是 `FlRouteObserver` 注册位置和 dialog 覆盖的行为）。如果用户的路由方案是 go_router / auto_route 这类，明确说明 observer 加在了哪里、嵌套栈有没有覆盖到。
+## 6.5 监听路由事件
+
+全局、事后的通知；页面侧不用混任何东西，注册了第 1 节的观察者就有。dialog、bottom sheet 也是路由，走同一条流。
+
+```dart
+// 只要普通页面（不含 dialog / bottom sheet）：
+final sub = FlPageTracker.instance.on<FlPageRouteChangeEvent>().listen((e) {
+  // e.action: push / pop / remove / replace      e.route: 本次变化的主角（replace 时是新的那个）
+  // e.from / e.to: 离开的 / 露出来的，各有 name、kind、arguments；没有页面露出时 to 为 null
+  final to = e.to;
+  if (to != null) Analytics.pageView(to.name, from: e.from?.name);
+});
+// 流从不关闭，订阅自己 cancel
+//
+// on<T>() 的五种粒度：
+//   FlPageRouteChangeEvent   普通页面        FlPopupRouteChangeEvent  dialog / bottomSheet 等弹层
+//   FlRouteChangeEvent       全部路由事件     FlPageIndexChangeEvent   容器换页
+//   FlPageEvent（= events）  全部切换事件
+// 停留时长是另一族事件，层级对称：on<FlPageStayEvent>() 等，见 sc-arch.md §20
+```
+
+- 名字是 `RouteSettings.name`；弹层用 `showDialog(routeSettings: const RouteSettings(name: 'confirm'), ...)` 起名，没起名是 `null`。
+- **带上发起导航的 tab**：上报用 `e.from?.path` / `e.to?.path`。点 `/home` 里 path 为 `/trade` 的 tab **里面**的按钮 push（或弹 dialog / bottom sheet），`e.from.path` 是 `/home/trade`；点 `/home` 页面自己（tab 外面）的按钮，`e.from.path` 是 `/home`；返回时 `e.to.path` 与离开时的 `from.path` 一致。`e.from.name` 始终是 `/home`。别自己去记「当前 tab」再拼。
+- 异步、事后：**拦不住导航**（用 `PopScope`），也不保证早于页面自己的 `onPageStart`。
+- **某个页面自己**被盖住 / 回来时要做事，仍用页面里的 `onPagePause` / `onPageResume`，别在这条流里按名字匹配。
+- 一次调用可能是多条事件（`pushAndRemoveUntil`、`popUntil`），四种动作的 `from` / `to` 对照表见 `sc-route.md` §19。
+- **返回值**：pop / remove / replace 事件的 `e.result` 是离开的那个路由带出来的值（`Navigator.pop(context, true)` 的 `true`，dialog / bottom sheet 关闭时带回的值也在这里），push 时为 `null`。它不进 `toMap()`，要上报就自己读这个字段。**页面自己**要拿下一页的返回值，仍然 `await Navigator.push(...)`。
+
+## 6.6 页面标识 path 与名字（路由页与子页同一个模型）
+
+**`path` 是标识，上报用它；`name` 只是名字 / 别名。** `path` = 所在页面的路由 path 拼上子页的 path，嵌套时一路拼下去。
+
+| 页面 | `pageName` | `pagePath`，事件里的 `path` 同此 |
+|---|---|---|
+| 路由页 `/home` | `/home` | `/home` |
+| `/home` 里 path 为 `/trade`、别名「交易」的 tab | `交易` | `/home/trade` |
+| `/trade` 里再嵌套的 `/spot` | 它的别名 | `/home/trade/spot` |
+| tab `/feed` 内独立路由栈里的 `/detail` | `/detail` | `/home/feed/detail` |
+
+| 发生了什么 | `from.path` | `to.path` |
+|---|---|---|
+| tab 从 `/feed` 切到 `/trade` | `/home/feed` | `/home/trade` |
+| 停在 `/trade` 时 push `/detail`，或弹 dialog / bottom sheet | `/home/trade` | `/detail` |
+| 从 `/detail` 返回 | `/detail` | `/home/trade` |
+
+- **path 从哪来**：路由是 `RouteSettings.name`（没有再问 `FlPageTracker.instance.routeNameResolver`）；子页是 `wrapChildren(paths:)` / `wrapItemBuilder(pathBuilder:)` 给的，**可选**——没给时用这一页的名字当这一段，名字也没给就是 `容器类型_页码`（`/home/TabBarView_1`）。
+- **拼接**：中间恰好一个 `/`，开头写不写 `/` 都行；根路由 `/` 拼 `/trade` 得到 `/trade`。不要自己 `join`，事件和 `pagePath` 给的已经是拼好的字符串。
+- **起名 / 给 path 只用 `wrapChildren` / `wrapItemBuilder`**：它们带着整层的表，还没构建的页也查得到（`jumpToPage`、`animationDuration: Duration.zero`）。手写 `FlPageIndexScope(path: ..., pageName: ...)` 只有挂载后才查得到，这类换页的 `to` 会是 `/home/TabBarView_4` 这样的默认值。
+- **没名字的路由，路由事件里 `path` 为 `null`**：tab 内独立路由栈里的也一样，不借用外层 tab 的 path（否则栈内没起名的弹窗和栈的根页面同一个 path）；里面有子页也不补（否则只剩裸的 `/a`，和真正的 `/a` 路由撞名）。页面用 `RouteSettings(name: ...)`、弹层用 `routeSettings` 起名；栈的根路由叫 `/` 时 path 就是外层 tab 的 path。这类路由里子页自己的 path（换页事件、`pagePath`）不带路由段，就是 `/a`。
+- **路由名带 query / fragment**：`path` 里的路由段会去掉它们（`/reset?token=abc` 里停在 `/b` → `/reset/b`），`name` 仍是原样。
+- **路由事件补子页的规则**：补的是发起这次导航的子页，按「最近一次按下落在哪」判断——落在给了 path 或名字、**导航那一刻仍在显示**的子页里（嵌套取最深一层）就补它，两样都没给的（轮播 banner）跳过、取外面那层；按在页面自己的按钮上，只用路由自己的 path。没有点击的导航（进 tab 自动弹的窗、定时器、深链）也按最近那次按下算：横滑切 tab 后还没点新页就导航，滑走的那页不算，只用路由自己的 path；内层 tab 被滑走、外层没动时退到外层那个子页。pop / remove 后露出来的一端用离开时记下的 path。刚 push 进来的路由只有自己的 path。停留事件里的路由不补子页，子页的停留看 `FlPageIndexStayEvent.path`。
+- **`FlPageTracker` 要在 `runApp` 之前用一次**（订阅、设 resolver 都算）：它第一次被用到时才接入页面生命周期，在那之前已经进栈的路由、已经挂载的子页不会被跟踪——首页没有停留事件、启动时就在的 tab 不发换页事件，之后的页面正常。debug 下接入晚了会在控制台提示一次。生成接入代码时把订阅写在 `main()` 里、`runApp` 之前，不要放进某个页面的 `initState`。
+- **在页面里读**：`pagePath` / `pageName`，**不必开 `observePageIndex`**（那个开关只管可见性跟不跟页码走）。子页内部更深处的 Widget 读到的是所在那一页的值。
+- **别做的事**：别把路由 path 拼进子页的 path（`paths: ['/home/feed']`），会出现两次；别用 `routeName` 当子页的标识——它是路由名，tab 之间都一样。
+- 路由名里若带用户标识（`/user/123`）或 query，会原样出现在 `pageName` / `pagePath` / 事件的 `name` **和 `path`** 里（`toMap()` 两者都带），上报前由业务一起脱敏，只清洗 `name` 不够。
+
+## 7. 接口（全部公开 API，签名照源码）
+
+```dart
+import 'package:fl_page_lifecycle/fl_page_lifecycle.dart';   // 唯一入口，别 import src/
+```
+
+**`enum FlLifecycleState`**（18 个，按声明顺序）：`onPageInit` `onPageContextReady` `onPagePostFrame` `onPageReassemble` `onPageEnterAnimationStart` `onPageStart` `onPageResume` `onPageEnterAnimationEnd` `onPagePause` `onPageStop` `onPageLeaveAnimationStart` `onPageLeaveAnimationEnd` `onPageDispose` `onAppResume` `onAppInactive` `onAppPause` `onAppForeground` `onAppBackground`。getter：`isAppEvent`（判断具体事件直接用 `==`，如 `state == FlLifecycleState.onPageResume`）。
+
+**`mixin FlPageLifecycleMixin<T extends StatefulWidget> on State<T>`**
+
+```dart
+// 可覆写开关（默认 false，取值恒定）
+bool get observePageIndex;   bool get observeAppLifecycle;
+// 只读
+String? routeName;  Object? arguments;        // ContextReady 之前、Dispose 时为 null
+bool isPageAppeared, isPageResumed, isForeground, isCurrent, isInPageScope;
+int pageIndex, currentPageIndex, pageScopeDepth;   // 不在 Scope 中为 -1；与 observePageIndex 无关
+String? pageName;  String? pagePath;               // 名字：路由页=路由名，子页=别名或默认名；path：路由页=/home，子页=/home/trade；不依赖 observePageIndex
+// 可覆写回调，全部 void、@protected、默认空实现
+onPageInit()  onPageContextReady(String? routeName, Object? arguments)  onPagePostFrame()
+onPageReassemble()                        // 仅 debug 热重载
+onPageStart()  onPageResume()  onPagePause()  onPageStop()  onPageDispose()
+onPageEnterAnimationStart()  onPageEnterAnimationEnd()
+onPageLeaveAnimationStart()  onPageLeaveAnimationEnd()
+onAppResume()  onAppInactive()  onAppPause()  onAppForeground()  onAppBackground()  // 需 observeAppLifecycle
+onPageIndexChanged(int from, int to)      // 需 observePageIndex 且在 Scope 内，只报本层
+// @mustCallSuper
+onLifecycleStateChanged(FlLifecycleState state)   // 18 个事件的统一出口
+appLifecycleChanged(AppLifecycleState state)      // 原始 App 状态分发器
+```
+
+**`FlPageIndexScope`**（StatefulWidget，构造非 const）
+
+```dart
+FlPageIndexScope({Key? key, required int pageIndex, required Listenable controller, required Widget child,
+  String? path, String? pageName, String? containerName})
+static List<Widget> wrapChildren({required Listenable controller, required List<Widget> children,
+  List<String?>? paths, List<String?>? names, String? containerName})
+  // paths / names 都可选、都与 children 等长；path 某项 null 用名字当这一段，name 某项 null 用默认名
+static NullableIndexedWidgetBuilder wrapItemBuilder({required Listenable controller, required NullableIndexedWidgetBuilder builder,
+  String? Function(int index)? pathBuilder, String? Function(int index)? nameBuilder, String? containerName})
+static int depthOf(BuildContext context)              // 不在 Scope 中 -1
+// 没有别的公开静态方法。要读当前页码，用混入主 mixin 的页面上的 currentPageIndex / pageIndex
+```
+
+**`FlPageLifecycleView`**（包一层 Widget，不混 mixin；mixin 的 getter 不对外暴露）
+
+```dart
+const FlPageLifecycleView({Key? key, bool observePageIndex = false, bool observeAppLifecycle = false,
+  void Function(BuildContext context, FlLifecycleState state)? onStateChanged,
+  void Function(BuildContext context, String? routeName, Object? arguments)? onRouteParam,
+  void Function(BuildContext context, int from, int to)? onPageIndexChanged,
+  required Widget child})
+// typedef: FlPageLifecycleCallback / FlPageRouteParamCallback / FlPageIndexChangedCallback
+```
+
+**`mixin FlPageControllerMixin`**（无 `on` 约束；不订阅任何东西，没有 dispose）
+
+```dart
+@mustCallSuper void onLifecycleChanged(FlLifecycleState state, {BuildContext? context})  // 页面转发入口
+void setupRouteInfo(String? name, Object? arguments)
+FlLifecycleState lifecycleState;                 // 最后收到的事件（转场动画、App 事件也会覆盖它）
+bool isPageResume, isPagePause;                  // 页面当前状态，只随 resume / pause / stop / dispose 变化
+bool isForeground;  String? routeName;  Object? arguments;
+// 回调与主 mixin 同名的 18 个，仅两处不同：
+void onPageContextReady(BuildContext? context)    // ⚠️ 签名不同
+void onPageIndexChanged(int from, int to)         // 不经 onLifecycleChanged 分发，页面要单独转发
+```
+
+**独立 mixin**（均 `on State<T>`，不与主 mixin 叠加）
+
+```dart
+FlPageRouteMixin:  ModalRoute? modalRoute; String? routeName; Object? arguments; bool isCurrent, hasRoute;
+                   onPageContextReady(String?, Object?)  onRouteStart()  onRouteResume()  onRoutePause()  onRouteStop()
+                   + 四个 on Page Enter/Leave Animation Start/End 回调
+FlAppLifecycleMixin:        bool isForeground;  onAppForeground/Background()  onAppResume/Inactive/Pause()  appLifecycleChanged(AppLifecycleState)（不用调 super）
+FlAnimationLifecycleMixin:  onPageEnterAnimationStart/End()  onPageLeaveAnimationStart/End()
+```
+
+**观察者与单例**
+
+```dart
+FlRouteObserver()               // factory，恒返回 FlRouteObserver.instance
+FlRouteObserverProxy()          // 无参，每个嵌套 Navigator 各 new 一个
+FlLifecycleManager.instance     // bool isForeground; Stream<bool> stream（已过滤）; Stream<AppLifecycleState> lifecycle;
+                                // listen() / cancel() 是 @visibleForTesting，只在测试 tearDown 里用
+```
+
+**页面切换与停留时长的统一出口**（页面侧无需 mixin；注册了 `FlRouteObserver` 就有路由的事件，包了 `FlPageIndexScope` 就有子页的事件）
+
+```dart
+FlPageTracker.instance          // 或 FlPageTracker()，同一个对象
+  Stream<FlPageEvent> events                        // 只有切换事件；异步广播流，从不关闭；订阅自己 cancel
+  Stream<T> on<T extends FlTrackEvent>()            // 只要某一类，T 见下面的事件层级（切换、停留两族）
+  bool changeEventsEnabled = true                   // 切换事件（FlPageEvent 一族）的开关；运行中可随时改
+  bool stayEventsEnabled = true                     // 停留时长（FlPageStayEvent 一族）的开关；关时进行中的那次直接丢弃
+  String? Function(Route route)? routeNameResolver       // 路由没有 RouteSettings.name 时兜底；App 启动时设一次
+  FlPageKind? Function(Route route)? routeKindResolver   // 第三方路由类型指认 kind；返回 null 走内置规则
+  void emit(FlTrackEvent event)                     // 把不走 Navigator 的弹层并进同一条流（切换或停留都行）
+                                                    // 按调用先后进流；前面有等返回值的 pop / remove / replace 时排在它后面，最多晚一个微任务
+  @visibleForTesting void debugResetResolvers()     // 测试 tearDown 里复位两个 resolver
+  @visibleForTesting DateTime Function()? debugStayClock   // 测试里注入停留计时的时钟
+  @visibleForTesting void debugResetStays()         // 测试 setUp / tearDown 里清空计时状态，并复位时钟与停留开关
+
+sealed FlTrackEvent（两族事件的公共根，sealed，不能派生）:  Map<String, Object?> toMap()
+sealed FlPageEvent extends FlTrackEvent:  FlPageNode? from, to
+// 事件层级 = on<T>() 的订阅粒度：
+//   FlTrackEvent                        切换 + 停留
+//   ├─ FlPageEvent                      全部切换事件（切换发生时发）
+//   │  ├─ FlRouteChangeEvent            全部路由事件
+//   │  │  ├─ FlPageRouteChangeEvent     普通页面（route 不是弹层）
+//   │  │  └─ FlPopupRouteChangeEvent    dialog / bottomSheet / 其他 PopupRoute / opaque: false 的路由
+//   │  └─ FlPageIndexChangeEvent        容器换页
+//   └─ FlPageStayEvent                  全部停留事件（一次停留**结束时**发）
+//      ├─ FlRouteStayEvent              全部路由的停留
+//      │  ├─ FlPageRouteStayEvent       普通页面
+//      │  └─ FlPopupRouteStayEvent      dialog / bottomSheet 等弹层
+//      └─ FlPageIndexStayEvent          PageView / TabBarView / IndexedStack 的子页
+FlRouteChangeEvent({required FlRouteAction action, required FlRouteInfo route, FlRouteInfo? previousRoute,
+                    bool previousRevealed = false, bool routeOnTop = true, Object? result})   // 工厂，不能 const
+  // Object? result：离开的路由带出来的返回值——pop 的参数、removeRoute 的参数、pushReplacement 给旧路由的 result；
+  //   push / 没传返回值时为 null；不进 toMap()
+  // sealed：按 route.isPopup 自动得到 FlPageRouteChangeEvent 或 FlPopupRouteChangeEvent；bool isPopup
+  // from/to 由 action 推出；pop/remove 后下层没露出 → to 为 null；replace 的新路由不在栈顶 → to 为 null
+FlPageIndexChangeEvent:  FlIndexedPageInfo from, to;  int fromIndex, toIndex, depth;  String fromName, toName;
+                         String path（= to.path）;  FlRouteInfo? route;  bool isParentVisible, isRouteCurrent, isOnScreen
+FlPageNode:        FlPageKind kind;  String? name;  String? path;  toMap()   // path 是标识：路由 path 拼子页 path
+FlRouteInfo({required FlPageKind kind, String? name, Object? arguments, String? path}):  bool isPopup;  String? path
+  // toMap 不含 arguments，含 path；path 不给时等于 name。库发出的事件里：路由段去掉 query / fragment；
+  //   路由切换事件补到发起导航的子页（/home/trade），返回时用离开时记下的；路由没有名字时为 null（不借外层 tab、不补子页）
+FlIndexedPageInfo: String name（非空）;  String path（非空，/home/trade）;  int index;  bool isDefaultName   // 构造函数 @internal
+sealed FlPageStayEvent:  FlPageNode page;  Duration duration;  DateTime startTime, endTime;  FlPageStayEndReason reason
+  // duration = endTime - startTime，取设备系统时间；toMap() 比切换事件多 durationMs / startTimeMs / reason
+FlRouteStayEvent({required FlRouteInfo route, required Duration duration, DateTime? startTime,
+                  FlPageStayEndReason reason = FlPageStayEndReason.closed})   // 工厂，不能 const；自己上报时用
+  // sealed：按 route.isPopup 自动得到 FlPageRouteStayEvent 或 FlPopupRouteStayEvent；FlRouteInfo route;  bool isPopup
+FlPageIndexStayEvent:  FlIndexedPageInfo page;  int index, depth;  String name;  String path（= page.path）;  FlRouteInfo? route
+                       // 构造函数 @internal，只由库发出
+enum FlPageStayEndReason { closed, hidden, background }   // 关闭 / 被盖住或切走 / App 退后台
+enum FlPageKind    { page, dialog, bottomSheet, popup, overlay, indexedPage }
+enum FlRouteAction { push, pop, remove, replace }
+// typedef: FlRouteNameResolver / FlRouteKindResolver
+```
+
+**事件总线**
+
+```dart
+mixin FlStateEventBusMixin on State:  observeEvent<T>(void Function(T event) onData)   dispatchEvent<T>(T event)   // dispose 自动取消
+FlGlobalEventBus（静态）:  Stream<T> observeEvent<T>()   void dispatchEvent<T>(T event)
+                          void configure(FlIEventBus bus)   Future<void> destroy()   ← destroy 仅测试可用
+                          // 按运行时类型投递：订阅父类型收到所有子类型；不能实例化
+FlEventBus({bool sync = false}) / FlEventBus.customController(StreamController<dynamic>)  implements FlIEventBus
+  // 回调里再 fire 可以（同步总线排队）；互相触发的环超过 64 层抛 StateError，同步、异步总线都一样
+  // customController 只收广播 controller；订阅一律用 on<T>()，别直接听 controller.stream
+FlIEventBus:  Stream<T> on<T>()   void fire(dynamic event)   Future<void> destroy()
+```
+
+## 8. 按需读（一次只读一个）
+
+| 要做的事 | `references/` |
+|---|---|
+| 视频、埋点、轮询/WebSocket、App 前后台 | `sc-page.md` |
+| 懒加载、嵌套容器、`onPageIndexChanged`、`IndexedStack` | `sc-index.md` |
+| 各路由框架注册、`popUntil`/`pushAndRemoveUntil`、转场动画、tab 内独立栈、**监听路由事件**（push/pop/replace/remove、dialog 与 bottom sheet 弹出关闭） | `sc-route.md` |
+| 事件总线、子树观测、Controller、统一埋点（按页面名上报）、`FlPageTracker` 统一出口、**停留时长统一上报**、`setState` 报错 | `sc-arch.md` |
+| 行为异常排查 | `pitfalls.md` |
+
+## 9. 交付前
+
+第 0 节的版本已确认之后，只跑项目本来就要跑的 `flutter analyze`，没有别的必做检查。
+
+**新接入了本库的 mixin 或 `FlPageLifecycleView` 时**：按第 2 节跑一次 `--only-diagnose`，确认接入的是页面而不是普通 Widget。
+
+**出问题时才用**：`analyze` 报找不到包或本库的名字未定义 → 第 0 节的脚本；回调不来 →
+
+```bash
+python3 scripts/verify_api_names.py <改动目录>   # 查编造的名字与高频接错方式；传目录，别传单文件
+```
+
+再不行查 `pitfalls.md`。
+
+交代改动时说明：改了哪些文件、观察者注册在哪、两对回调按什么选的；接入对象不是页面时，写明这是 Widget 级用法及其限制。

@@ -1,4 +1,4 @@
-# 五维度检查清单
+# 检查清单
 
 每条格式：**怎么识别** → **为什么是问题** → **改造方向**。
 清单是索引不是判决书：命中某条只说明"值得去读那段代码"，是否成为报告条目取决于你读完原文后的判断。
@@ -13,6 +13,7 @@
 - [维度四：代码精简](#维度四代码精简)
 - [维度五：扩展性与解耦](#维度五扩展性与解耦)
 - [维度六：网络请求并发与调度](#维度六网络请求并发与调度)
+- [维度七：代码安全与隐私](#维度七代码安全与隐私)
 - [Timer 专项检查](#timer-专项检查跨内存--卡顿--网络)
 - [高频误报清单](#高频误报清单必读)
 
@@ -402,6 +403,173 @@ final data = jsonDecode(resp.body);
 - **P0**：扇出规模由外部数据决定且无上限（`Future.wait` 打整个列表、itemBuilder 内发请求）；轮询叠加导致请求无限堆积；`handler.next` 漏调导致请求永久挂起；`http` 不判 statusCode 直接解析（必然在服务端报错时崩）
 - **P1**：无防抖搜索、分页无守卫、重试无退避、每次新建 client、请求无超时；**拦截器里打印完整响应体或做加解密**；反复触发的入口不取消旧请求；请求失败无人接住
 - **P2**：缺 in-flight 去重、未设 `maxConnectionsPerHost`、大 JSON 未走后台 isolate（量级不明时）、错误未分类、首屏请求可再分优先级
+
+---
+
+## 维度七：代码安全与隐私
+
+以资深安全开发的视角查。这一维和前六维有三处不同，先记住：
+
+- **范围是整个 package 目录，不只 `lib/`**。密钥和个人信息最常待的地方是 `example/`、`test/` 夹具、`.env`、签名文件、`AndroidManifest.xml`、`Info.plist`——而 `dart pub publish` 默认会把 `example/` 和 `test/` 一起发出去。
+- **注释和字符串是重点**，别的维度会跳过它们，这一维专看它们。
+- **报告和对话里不许出现完整的敏感值**。扫描输出已经脱敏；你 Read 原文看到了真值，写进报告时一律换成 `‹已脱敏›`。把密钥抄进报告，等于再泄漏一次。
+
+前提性判断：**客户端里没有秘密**。任何写进 Dart 代码的东西——常量、`--dart-define`、`String.fromEnvironment` 的默认值、混淆后的字符串、asset 里的配置——都能从安装包里取出来。所以结论永远不是「藏好一点」，而是「这个东西该不该在客户端」。
+
+### 7.1 硬编码的凭据（P0 的主要来源）
+
+**怎么识别**
+
+- 有明确格式的：云厂商 AccessKey（`AKIA…`、`LTAI…`、`AKID…`）、`AIza…`、GitHub / GitLab / Slack token、`sk_live_…`、`sk-…`、JWT（`eyJ….eyJ….…`）、`-----BEGIN … PRIVATE KEY`、钉钉 / 飞书 / 企业微信机器人 webhook、`scheme://user:pass@host`、写死的 `'Bearer …'` / `'Basic …'`。
+- 没有格式、靠名字的：`password` / `secret` / `token` / `apiKey` / `appSecret` / `signKey` / `aesKey` / `salt` 等变量被赋了一个字面量。
+- 换了个马甲的：`String.fromEnvironment('KEY', defaultValue: '真值')`、base64 或逐字符拼出来的字符串、`List<int>` 形式的密钥、放在 `assets/` 里的 json / env 配置。扫描抓不到这几种，**要人工看配置类和 asset 目录**。
+
+**为什么是问题** 安装包可以被解包、反编译、抓字符串表。发到 pub.dev 的包更直接——源码公开，且**已发布的版本不能删除**，只能 retract。
+
+**改造方向**
+
+1. **先处置，后改代码**：确认是真凭据，立刻去对应控制台吊销 / 轮换。只删代码不轮换，等于没修。
+2. 服务端密钥（能调后端管理接口、能签名、能付费的）一律挪到服务端，客户端只拿短期、限权的令牌。
+3. 确实只能放客户端的（地图 key、推送 appId 这类设计上就公开的标识）：在厂商后台按包名 / 签名 / 域名做限制，并在报告里写明「这是公开标识，不是泄漏」。
+4. 入过 git 的：用 `git filter-repo` 清历史并强推，通知所有克隆过的人；但**仍然必须轮换**，清历史不能撤回已经被拉走的拷贝。
+
+### 7.2 不该进仓库或发布包的文件
+
+**怎么识别** `.env*`、`*.jks` / `*.keystore`、`key.properties`、`*.p12` / `*.pfx` / `*.p8` / `*.mobileprovision`、`*.pem` / `*.key`、`id_rsa`、`google-services.json` / `GoogleService-Info.plist`、`service-account*.json`、`.npmrc` / `.netrc`、`local.properties`。扫描会标出每个文件是「已被 git 跟踪 / 被忽略 / 曾经提交过又删了」。
+
+**逐项确认**
+
+- `.gitignore` 覆盖了吗？**`.pubignore` 存在时 pub 不再看 `.gitignore`**，两份都要有。
+- 发布面到底有什么：`dart pub publish --dry-run` 会列出将要上传的全部文件，这是唯一可靠的答案。
+- 「曾经提交过」的按已泄漏处理（见 7.1 第 4 条）。
+
+### 7.3 个人信息与内部信息
+
+**怎么识别** 手机号、身份证号（扫描做了校验位验证）、银行卡号（Luhn）、邮箱、真实姓名与住址；内网 IP、`*.internal` / `*.corp` / `test.` / `staging.` / `uat.` 域名；`/Users/<名字>/` 这类本机路径；注释里的工号、同事姓名、内部工单链接、内部文档地址。
+
+**最常见的来源**：测试夹具和 mock 数据直接拷了线上的一条记录；示例代码里填了自己的手机号；注释里写「有问题找某某 139…」；日志样例贴进了文档注释。
+
+**为什么是问题** 真实个人信息进了源码就是一次数据泄漏，受个保法 / GDPR 约束；内部地址暴露网络结构和未加固的测试环境。
+
+**改造方向** 测试数据用明显虚构的值（手机号用 `13800138000`，身份证号自己造一个校验位不成立的，邮箱用 `@example.com`）；环境地址走构建配置，release 构建里不含测试域名；注释里的联系方式改成团队别名。
+
+### 7.4 日志、崩溃上报与埋点
+
+**怎么识别**
+
+- `print` / `debugPrint` / `log` / `logger.*` 的参数里出现 token、密码、Authorization、Cookie、手机号、证件号、验证码。
+- **网络日志拦截器**：`LogInterceptor`、`PrettyDioLogger`、`HttpLoggingInterceptor` 等。Dio 的 `LogInterceptor` **默认就打印请求头**，Authorization 和 Cookie 在里面。
+- 整个对象丢进日志：`print(user)`、`log('$response')`。**去看那个类的 `toString()`**——自动生成的（freezed、equatable、data class）会把所有字段打出来。
+- 崩溃上报与埋点：`Sentry.captureException`、`FirebaseCrashlytics.recordError`、`setUserIdentifier`、自定义埋点参数里带了个人信息或完整 URL（query 里常有 token）。
+
+**为什么是问题** `debugPrint` **在 release 构建里照样输出**，只是做了限流；Android 上任何有 `READ_LOGS` 的调试工具、iOS 的控制台都能读到。崩溃上报把数据送到了第三方。
+
+**改造方向** 日志统一走一个封装，release 下整体关闭或只留错误级别；拦截器包在 `if (kDebugMode)` 里；敏感模型重写 `toString()` 只打非敏感字段；上报前对 URL 去 query、对标识做哈希。
+
+### 7.5 本地存储
+
+**怎么识别** token / 密码 / 证件信息经 `SharedPreferences`、`Hive`、`GetStorage`、`MMKV`、`sqflite`、`File.writeAsString` 落盘；`Clipboard.setData` 放了敏感值；敏感图片 / 文件存在外部存储或 `getTemporaryDirectory()` 里不清理。
+
+**为什么是问题** 这些都是明文。root / 越狱设备直接可读，Android `allowBackup` 开着时整个数据目录能被 `adb backup` 导出，iOS 会进 iTunes / iCloud 备份。
+
+**改造方向** 凭据放 Keychain / Keystore（`flutter_secure_storage`，并关掉 iCloud 同步）；必须落库的敏感数据用系统密钥加密（SQLCipher 的口令也不能写死）；能不存就不存——密码永远不该存，只存换来的令牌。
+
+### 7.6 传输
+
+**怎么识别** `http://`、`ws://`；`badCertificateCallback` / `onBadCertificate` 返回 `true`；自定义 `HttpOverrides`；`validateCertificate: false`；Android `usesCleartextTraffic="true"`、network security config 信任用户证书；iOS `NSAllowsArbitraryLoads`。
+
+**为什么是问题** 明文协议下同一 Wi-Fi 上的任何人都能读和改。关掉证书校验的 HTTPS 和明文等价——「为了联调方便」加的那一行最容易被带上线。
+
+**改造方向** 全量 HTTPS；关校验的代码只允许出现在 `kDebugMode` 分支且最好由编译期常量控制；高价值接口（登录、支付）加证书 / 公钥固定，并准备好证书轮换的方案。**证书固定没做不算缺陷，只作为加固建议**，别定成 P0。
+
+### 7.7 加密与随机数
+
+**怎么识别** MD5 / SHA1 用于口令或签名；DES / 3DES / RC4；AES-ECB；写死的 key、固定或全零 IV；`Random()` 用来生成令牌、验证码、盐、会话 ID、文件名里的不可猜部分；把 base64 / 异或 / 自己写的置换当加密；口令只哈希不加盐、不做慢哈希。
+
+**判断要点** 先看**用途**。MD5 用来算缓存键、文件去重、ETag 完全没问题，报出来就是误报。只有当它承担「防篡改」「防猜测」「防还原」的职责时才是问题。
+
+**改造方向** `Random.secure()`；AES-GCM（或 CBC + HMAC），IV 每次随机并随密文存放；口令处理交给服务端；客户端「加密」如果密钥也在客户端，要在报告里写明它只能防君子。
+
+### 7.8 WebView、外部跳转与 Deep Link
+
+**怎么识别** `JavaScriptMode.unrestricted`；`addJavaScriptChannel` / `addJavaScriptHandler`；`allowFileAccess` 一族；`loadRequest` / `loadUrl` 的地址来自路由参数、接口字段、扫码结果；`launchUrl` 的参数来自外部；`onGenerateRoute` / `GoRoute` / `uni_links` / `app_links` 把 URL 参数直接当成业务参数用。
+
+**为什么是问题** 能让 WebView 打开任意页面 + 页面能调 JS Bridge = 任意网页可以调用你暴露的原生能力（取 token、读文件、发起支付）。Deep link 是**不可信输入**，任何应用和网页都能构造。
+
+**改造方向** 加载前校验域名白名单（比 host，不要用 `contains` / `startsWith` 比字符串——`https://good.com.evil.com`、`https://evil.com/?good.com` 都能绕过）；Bridge 的 handler 里再校验一次当前页面的域名；`launchUrl` 只放行明确的 scheme；deep link 带进来的参数按用户输入对待，涉及资金、账号的操作必须二次确认。
+
+### 7.9 注入与不可信输入
+
+**怎么识别**
+
+- SQL：`rawQuery` / `execute` / `customSelect` 用 `$变量` 或 `+` 拼语句；`where: 'id = $id'`。
+- 路径：`File('$dir/$name')` 的 `name` 来自服务端、文件选择器、压缩包条目（**zip slip**：解压时条目名带 `../`）。
+- 命令与脚本：`Process.run` 带外部输入；`runJavaScript('fn("$value")')`。
+- 反序列化：`jsonDecode` 结果不校验类型直接 `as`（崩溃面，归到 ① 更合适）；`dart:mirrors`、`Function.apply`、从远端下发后执行的脚本或 DSL。
+- 平台通道：`MethodChannel` handler 不校验 `call.arguments` 的类型与范围；把 token 等敏感值经 channel 传给不受控的原生插件。
+
+**改造方向** SQL 用 `?` 占位符 + 参数数组；路径用 `path.basename` 取名后再用 `path.isWithin(目标目录, 结果)` 校验；注入 JS 的值用 `jsonEncode` 转义。
+
+### 7.10 调试后门与只在 debug 生效的校验
+
+**怎么识别** 和写死的账号 / 口令 / 万能验证码比较；`skipAuth` / `bypassSsl` / `mockLogin` 之类的开关；隐藏入口（连点 N 次版本号、特殊手势、特定输入）能打开环境切换或调试面板；**安全校验写在 `assert` 里**；`if (kDebugMode)` 的 `else` 分支缺失导致 release 走了不校验的路径；环境切换的默认值指向测试环境。
+
+**为什么是问题** `assert` 在 release 构建中被**整个移除**，里面的校验上线后不存在。后门的口令在字符串表里，一搜就有。
+
+**改造方向** 调试能力用编译期常量（`bool.fromEnvironment` 或单独的 flavor 入口文件）隔离，让 tree-shaking 把它从 release 产物里摇掉；校验逻辑用 `if (...) throw`，不用 `assert`。
+
+### 7.11 隐私合规
+
+**怎么识别** 依赖里有 `device_info_plus`、`android_id`、`advertising_id`、`geolocator`、`flutter_contacts`、`installed_apps`、`network_info_plus` 等；`Clipboard.getData`；AndroidManifest 里的敏感权限；第三方 SDK（统计、推送、广告、地图）的初始化位置。
+
+**逐项确认**
+
+- **采集发生在用户同意隐私政策之前吗？** 最常见的违规是 `main()` 或首页 `initState` 里就初始化了会采集设备标识的 SDK。应用商店和监管检测查的就是「同意前有没有调用」。
+- 取的是不是业务必需的最小范围（要城市就别取精确定位；要去重就别取 IMEI，用应用内生成的 ID）。
+- 权限是不是用到时才申请，拒绝后功能能不能降级。
+- 对 **package** 而言：它替宿主应用采集了什么，README 里说明了没有——宿主的隐私政策要靠这个来写。
+
+这一条多数时候给不出代码级的定论，如实写「需产品 / 法务确认」，别断言违规。
+
+### 7.12 供应链
+
+**怎么识别** `pubspec.yaml` 里：`git:` 依赖没有 `ref`（或 ref 是分支名而不是 commit）；版本写 `any`；`dependency_overrides`；依赖源是 `http://`；来源不明的小众包承担了加密、网络、支付职责。应用工程的 `pubspec.lock` 没入库。
+
+**改造方向** git 依赖锁到 commit hash；应用提交 lock 文件；`dart pub outdated` 与 OSV（`osv-scanner`）检查已知漏洞——**这一步本 skill 没法离线做，报告里写明「未做已知漏洞比对」**。
+
+### 7.13 扫描抓不到、必须人工看的
+
+正则只能找到「长得像」的东西。下面这些要打开代码读：
+
+- 敏感模型的 `toString()` / `toJson()` / `debugFillProperties` 里有没有把密码、token 带出去。
+- 异常信息：`throw Exception('login failed: $password')`、把服务端原始报错（含 SQL、堆栈、内网地址）直接弹给用户。
+- 敏感页面（支付、证件、口令）有没有防截屏 / 录屏（Android `FLAG_SECURE`），切到后台时任务切换器里的快照有没有遮挡。
+- 敏感值在内存里待多久：放在全局单例 / static 里常驻，还是用完即清；登出时有没有清掉 token、缓存、WebView Cookie、本地数据库。
+- 图片 / 文件缓存里有没有带敏感内容（证件照、带水印的凭证），登出时清不清。
+- 输入框：口令框 `obscureText`、关掉 `enableSuggestions` / `autocorrect`，避免进系统输入法词库。
+- 权限与鉴权只做在前端：按钮隐藏了但接口没校验——这在客户端代码里看得出线索（只有 UI 判断、请求里不带鉴权信息），值得提一句。
+
+### 7.14 定级参考
+
+- **P0**：真实有效的凭据进了仓库或发布包（含私钥、签名口令、服务端密钥）；证书校验在 release 路径上被关闭；真实个人信息进了源码；调试后门在 release 可达；WebView 可被外部输入导向任意页面且暴露了敏感 Bridge。
+- **P1**：token / 口令明文落盘；日志或上报里带凭据与个人信息且无 debug 保护；面向敏感接口的明文 HTTP；SQL 拼接且输入来自外部；`Random()` 生成令牌或验证码；安全校验写在 `assert` 里；同意前采集设备标识。
+- **P2**：内网 / 测试地址、开发者路径、员工邮箱进了代码；弱算法用于非关键用途；依赖未锁定；缺证书固定、缺防截屏这类加固项；`allowBackup` 未关。
+- **P3**：`http://` 出现在注释或文档里；测试目录里明显虚构的假数据。
+
+定级看**真不真、能不能被利用**，不看「长得像不像」。一个 `AKIA…` 如果是 AWS 文档里的示例值，就不是问题。
+
+### 7.15 本维度的误报
+
+- **键名不是密钥**：`const kToken = 'access_token'`、`headers['Authorization']`、`prefs.getString('password_hint')`。
+- **文案不是密钥**：`'Please enter your password'`、l10n 文件里的提示语。
+- **占位符与示例值**：`'YOUR_API_KEY'`、`'xxx'`、厂商文档里的示例 key、README 里的示意。
+- **设计上公开的标识**：Firebase 的 `apiKey`、地图 SDK key、推送 appId、微信 AppID（不是 AppSecret）——它们本来就随包分发，靠后台的包名 / 签名限制来保护。写「确认已在厂商后台做了限制」，不要写成泄漏。
+- **本地回环与标准命名空间**：`http://localhost`、`http://10.0.2.2`（模拟器访问宿主机）、`http://schemas.android.com/…`、`http://www.w3.org/…`。
+- **MD5 / SHA1 用于非安全用途**：缓存键、去重、校验下载完整性（配合 HTTPS 时）。
+- **`Random()` 用于动画、抖动、随机展示**：与安全无关。
+- **`kDebugMode` 保护下的一切**：日志、关校验、调试面板。确认 `else` 分支是安全的即可。
+- **`example/` 里的演示代码**：标准更宽，但**凭据和真实个人信息不在此列**——示例工程一样会发出去。
+- **被 `.gitignore` 忽略的本机生成物**：`local.properties`、`Generated.xcconfig`，不入库也不发布，不算问题。
 
 ---
 
